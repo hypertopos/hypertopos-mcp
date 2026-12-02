@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-02
+
+### Changed
+
+- `score_motif` and `find_high_potential_motifs` answer `cycle_3` much faster on accounts with busy counterparties; results are unchanged.
+- `aggregate`: `median` / `pct<N>` are exact at every pattern size (they were approximate on large patterns), and `find_anomalies` on large patterns orders entities with an equal `delta_norm` by key, so pages do not overlap between calls.
+- `find_anomalies` with `summary=true` no longer reads entity properties it leaves out, and the binary-geometry check behind its note runs once per pattern version instead of on every call.
+
+### Fixed
+
+- `score_motif` and `find_high_potential_motifs` find `split_recombine` and `bipartite_burst` motifs that later ordinary edges of the seed moved out of its last window, and a `bipartite_burst` whose seed also dealt with other counterparties in the same window.
+- tools.md states the `split_recombine` time order as the server applies it: each intermediary's recombine follows its own split by at most one window; the motif was described as all splits preceding all recombines within one window.
+
 ## [0.12.0] — 2026-11-12
 
 ### Changed

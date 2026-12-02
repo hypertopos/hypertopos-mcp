@@ -357,8 +357,12 @@ def find_anomalies(
     )
 
     serialized = [_serialize_polygon(p) for p in polygons]
-    entity_line_id = resolve_entity_line_id(sphere, pattern_id)
-    enriched = enrich_polygons(serialized, reader, sphere, entity_line_id)
+    # Summary mode drops the properties enrichment adds, so it skips the reads.
+    if summary:
+        enriched = serialized
+    else:
+        entity_line_id = resolve_entity_line_id(sphere, pattern_id)
+        enriched = enrich_polygons(serialized, reader, sphere, entity_line_id)
     labels = pattern.dim_labels
     for poly, ep in zip(polygons, enriched, strict=True):
         if ep.get("is_anomaly"):

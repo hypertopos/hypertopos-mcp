@@ -97,6 +97,26 @@ def test_find_anomalies_event_pattern_sends_endpoint_properties_once(open_berka_
         assert table["columns"][0] == "point_key" and len(keys) == len(set(keys))
 
 
+def test_find_anomalies_summary_true_reads_no_properties(open_berka_sphere, monkeypatch):
+    """summary=True drops properties, so it does not read them; the answer is unchanged."""
+    from hypertopos_mcp.server import _state
+    from hypertopos_mcp.tools.navigation import find_anomalies
+
+    for pattern_id in ("account_stress_pattern", "tx_pattern"):
+        before = json.loads(find_anomalies(pattern_id=pattern_id, top_n=4, summary=True))
+        reader = _state["session"]._reader
+
+        def _refuse(*args, **kwargs):
+            raise AssertionError("summary=True read point properties")
+
+        with monkeypatch.context() as m:
+            m.setattr(reader, "read_points_batch", _refuse)
+            after = json.loads(find_anomalies(pattern_id=pattern_id, top_n=4, summary=True))
+        before.pop("elapsed_ms", None)
+        after.pop("elapsed_ms", None)
+        assert after == before
+
+
 def test_find_anomalies_summary_true_trims_payload(open_berka_sphere):
     """summary=True drops delta, edges, properties; response < 50% of full payload."""
     from hypertopos_mcp.tools.navigation import find_anomalies

@@ -23,9 +23,7 @@ def binary_geometry_note_for_pattern(pattern_id: str) -> str | None:
     """Return warning note if pattern uses binary geometry, else None."""
     from hypertopos_mcp.server import _state
 
-    nav = _state["navigator"]
-    overview = nav.sphere_overview(pattern_id)
-    if overview and overview[0].get("geometry_mode") == "binary":
+    if _state["navigator"].geometry_mode(pattern_id) == "binary":
         return _BINARY_GEOMETRY_NOTE
     return None
 

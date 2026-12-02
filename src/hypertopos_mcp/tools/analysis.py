@@ -4470,7 +4470,7 @@ def score_motif(
 
     Typology word -> motif_type: fan_out (one source, many targets); fan_in (many sources, one sink); cycle / round-trip -> cycle_2 (A<->B) or cycle_3 (A->B->C->A); scatter_gather -> split_recombine, direction="forward" (seed is the source); gather_scatter -> split_recombine, direction="backward" (seed is the sink); bipartite -> bipartite_burst (k sources x m sinks); stack / layering -> chain_k (open chain of k accounts); structuring (one large hop, then small hops).
     pattern_id is the anchor pattern (an event pattern raises and names its anchor). The score is the product of edge_potential over the motif's edges: a motif of rare edges is rare.
-    time_window_hours: None = motif default (168h fan_out, fan_in, chain_k, split_recombine; 72h cycle_3; 24h cycle_2, bipartite_burst; 1h structuring); fan_out / fan_in take the densest such window in the seed's history.
+    time_window_hours: None = motif default (168h fan_out, fan_in, chain_k, split_recombine; 72h cycle_3; 24h cycle_2, bipartite_burst; 1h structuring); fan_out / fan_in take the densest such window in the seed's history; split_recombine / bipartite_burst look in the seed's last window, then its densest.
     min_k: distinct-neighbour (bipartite_burst: source) threshold for fan_out / fan_in / split_recombine / bipartite_burst (default 3, >= 2). min_m: bipartite_burst sinks (default 3). k: chain_k length, 3-8 (default 4). amt1_min / amt2_max: structuring hop-1 minimum / hops-2-3 maximum. direction: split_recombine only. Each is ignored by other motif types.
     Over 50 edges, edges and breakdown keep the top 50 by edge_potential (edges_truncated, edges_total_count, breakdown_summary).
     Returns: found, score, log_score, score_clamped, motif_type, breakdown, edges, motif-specific fields (ring, counterparty, path, sources / sinks, k, frontier_truncated on chain_k); reason when not found. Typology atoms per motif type: the score_motif entry in tools.md.
@@ -4512,7 +4512,7 @@ def find_high_potential_motifs(
     """Which accounts form the strongest schemes of motif_type in pattern_id? Ranks motif instances over every seed, highest score first.
 
     motif_type, time_window_hours, min_k, min_m, k, amt1_min, amt2_max and direction mean the same as in score_motif (which maps typology words to motif types); pattern_id is the anchor pattern. For one known account call score_motif instead.
-    The first call per (pattern, motif_type, window, min_k, min_m, k, amt1_min, amt2_max, direction) enumerates every seed and can take 30-90 s above 500k entities; later calls hit an LRU cache (8 entries). seeds filters the cached ranking to given accounts; top_n is capped at 100. Motifs over 50 edges are truncated as in score_motif.
+    The first call per (pattern, motif_type, window, min_k, min_m, k, amt1_min, amt2_max, direction) enumerates every seed and can take a few minutes above 500k entities; later calls hit an LRU cache (8 entries). seeds filters the cached ranking to given accounts; top_n is capped at 100. Motifs over 50 edges are truncated as in score_motif.
     Returns: motif_type once and results[] with score, log_score, score_rank_pct, is_high_potential (p95 within motif_type) and the motif-specific fields.
     """  # noqa: E501
     _require_navigator()
