@@ -121,12 +121,35 @@ def reopening_berka_sphere(open_berka_sphere):
     _berka_state_snapshot = dict(_state)
 
 
+def _drop_restored_bound_methods(obj: object) -> None:
+    """Remove bound methods a monkeypatch undo left on a shared instance.
+
+    ``monkeypatch.setattr(instance, "method", ...)`` restores by storing the
+    original bound method in the instance ``__dict__``; it then shadows every
+    later class-level patch of that method in other tests.
+    """
+    attrs = getattr(obj, "__dict__", None)
+    if not attrs:
+        return
+    for name, value in list(attrs.items()):
+        if getattr(value, "__self__", None) is obj and getattr(type(obj), name, None) is getattr(
+            value, "__func__", None
+        ):
+            del attrs[name]
+
+
 @pytest.fixture(autouse=True)
 def _restore_berka_state():
     """Restore _state after tests that replace it with mocks."""
     yield
     if _berka_state_snapshot is not None:
         from hypertopos_mcp.server import _state
+
+        for state in (_state, _berka_state_snapshot):
+            session = state.get("session")
+            _drop_restored_bound_methods(state.get("navigator"))
+            _drop_restored_bound_methods(session)
+            _drop_restored_bound_methods(getattr(session, "_reader", None))
 
         # A test that clears only the navigator (keeping the sphere) must not
         # leave later tests with a sphere and no navigator.

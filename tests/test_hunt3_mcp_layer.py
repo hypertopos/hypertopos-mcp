@@ -297,6 +297,7 @@ def test_attract_boundary_reports_score_rank_and_no_q_value(
     )
     nav.π6_attract_boundary.return_value = [(poly, 0.1)]
     monkeypatch.setitem(_state, "navigator", nav)
+    monkeypatch.setitem(_state, "sphere", MagicMock())
     out = json.loads(attract_boundary("alias", "pat_a"))
     entry = out["results"][0]
     assert entry["score_rank_pct"] == 42.0
@@ -381,3 +382,13 @@ def test_open_sphere_pattern_summary_lists_dimension_block_columns() -> None:
     )
     summary = _pattern_summary(SimpleNamespace(patterns={"entity_pattern": pattern}))
     assert summary["entity_pattern"]["dimensions"] == ["n out", "amount sum out", "lat"]
+
+
+def test_motif_tools_bipartite_sink_default_is_two() -> None:
+    import inspect
+
+    from hypertopos_mcp.tools import analysis
+
+    for tool in (analysis.score_motif, analysis.find_high_potential_motifs):
+        fn = getattr(tool, "__wrapped__", tool)
+        assert inspect.signature(fn).parameters["min_m"].default == 2, tool

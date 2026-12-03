@@ -29,12 +29,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      # hypertopos (the core library) comes from PyPI; its dev extra brings the
-      # test tooling.
+      # hypertopos (the core library) comes from the hypertopos-py repository at
+      # the same tag (main otherwise), so a release is tested against its own
+      # core even before that core reaches PyPI; its dev extra brings the test
+      # tooling.
       - name: Install
+        env:
+          CORE_REF: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "hypertopos[dev]" -e .
+          python -m pip install "hypertopos[dev] @ git+https://github.com/hypertopos/hypertopos-py@${CORE_REF}" -e .
 
       - name: ruff check
         run: python -m ruff check .

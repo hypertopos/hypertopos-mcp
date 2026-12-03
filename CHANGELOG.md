@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-03
+
+### Changed
+
+- `score_motif` and `find_high_potential_motifs`: `bipartite_burst` needs at least 2 sinks by default (`min_m=2`, was 3). Pass `min_m=3` for the previous stricter shape.
+
+### Fixed
+
+- `find_high_potential_motifs` returns the same `seed` for each motif, and the same order of tied scores, on every server start.
+
 ## [0.13.0] — 2026-12-02
 
 ### Changed

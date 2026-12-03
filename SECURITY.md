@@ -1,6 +1,6 @@
 # Security
 
-## Current version: 0.13.0
+## Current version: 0.13.1
 
 `hypertopos-mcp` runs locally as an MCP server over stdio or local HTTP. No auth layer, no multi-tenancy.
 
