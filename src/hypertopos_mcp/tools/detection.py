@@ -10,7 +10,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from hypertopos_mcp._format import json_default, sanitize_for_json
+from hypertopos_mcp._format import attach_calibration, json_default, sanitize_for_json
 from hypertopos_mcp.server import _require_navigator, _state, mcp, timed
 
 
@@ -197,7 +197,7 @@ def detect_segment_shift(
 
     max_cardinality: skip columns with more distinct values (default 50).
     min_shift_ratio: min segment/population anomaly rate ratio to report (default 2.0).
-    Returns: segments with anomaly_rate, shift_ratio, entity_count, interpretation.
+    Returns: segments with anomaly_rate, shift_ratio, entity_count, interpretation; calibration.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -238,4 +238,5 @@ def detect_segment_shift(
                 f"min_shift_ratio={min_shift_ratio}x the population anomaly rate. "
                 f"Try lowering min_shift_ratio (e.g. 1.5) or max_cardinality={max_cardinality}."
             )
+    attach_calibration(out, pattern_id)
     return json.dumps(sanitize_for_json(out), indent=2)

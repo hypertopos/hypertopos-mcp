@@ -1,4 +1,10 @@
 {
+  "calibration": {
+    "guarantee": "marginal",
+    "n_ref": 121,
+    "scope": "global",
+    "status": "ok"
+  },
   "explain_anomaly": {
     "anomaly_score": 0.9793388,
     "axes": {
@@ -16,49 +22,49 @@
       {
         "bits": 1.2484,
         "dim": "n_distinct_banks",
-        "pct_of_total": 0.2532,
+        "pct_of_total": 25.3,
         "z": -1.877
       },
       {
         "bits": 1.1626,
         "dim": "tx_count",
-        "pct_of_total": 0.2358,
+        "pct_of_total": 23.6,
         "z": -1.1305
       },
       {
         "bits": 1.0482,
         "dim": "burst_daily",
-        "pct_of_total": 0.2126,
+        "pct_of_total": 21.3,
         "z": 2.0016
       },
       {
         "bits": 0.5526,
         "dim": "burst_monthly",
-        "pct_of_total": 0.1121,
+        "pct_of_total": 11.2,
         "z": 1.6855
       },
       {
         "bits": 0.4982,
         "dim": "burst_weekly",
-        "pct_of_total": 0.101,
+        "pct_of_total": 10.1,
         "z": 1.8129
       },
       {
         "bits": 0.2176,
         "dim": "n_standing_orders_derived",
-        "pct_of_total": 0.0441,
+        "pct_of_total": 4.4,
         "z": -0.9215
       },
       {
         "bits": 0.1269,
         "dim": "n_categories",
-        "pct_of_total": 0.0257,
+        "pct_of_total": 2.6,
         "z": -0.6175
       },
       {
         "bits": 0.0762,
         "dim": "n_operations",
-        "pct_of_total": 0.0155,
+        "pct_of_total": 1.5,
         "z": -0.2886
       }
     ]
@@ -104,11 +110,9 @@
   },
   "primary_key": "85",
   "reliability_flags": {
-    "confidence": null,
-    "dominant_dim": "_d_burst_daily",
-    "dominant_dim_share": 0.5233,
+    "dominant_dim": "n_distinct_banks",
+    "dominant_dim_share": 0.2532,
     "flags": [],
-    "low_confidence_bucket": false,
     "single_dim_driven": false
   },
   "root_cause": {
@@ -124,25 +128,24 @@
           {
             "bits": 1.2484,
             "dim": "n_distinct_banks",
-            "pct_of_total": 0.2532,
+            "pct_of_total": 25.3,
             "z": -1.877
           },
           {
             "bits": 1.1626,
             "dim": "tx_count",
-            "pct_of_total": 0.2358,
+            "pct_of_total": 23.6,
             "z": -1.1305
           },
           {
             "bits": 1.0482,
             "dim": "burst_daily",
-            "pct_of_total": 0.2126,
+            "pct_of_total": 21.3,
             "z": 2.0016
           }
         ]
       },
-      "role": "root",
-      "severity": "low"
+      "role": "root"
     },
     "summary": "Entity 85 is low in account_behavior_pattern; primary witness: n_distinct_banks; branches found: none; 0 nodes.",
     "truncated": false

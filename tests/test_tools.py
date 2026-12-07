@@ -666,6 +666,36 @@ class TestFindCommonRelations:
         for k in list(_state.keys()):
             _state[k] = None
 
+    def test_shared_dim_lines_named_by_dimension(self) -> None:
+        from types import SimpleNamespace
+
+        from hypertopos_mcp.server import _state
+        from hypertopos_mcp.tools.analysis import find_common_relations
+
+        navigator_mock = MagicMock()
+        navigator_mock.find_common_relations.return_value = {
+            "common": {("_d_tx_count", ""), ("stores", "STORE-01")},
+            "edges_a": 3,
+            "edges_b": 3,
+        }
+        pattern = SimpleNamespace(
+            relations=[SimpleNamespace(line_id="stores"), SimpleNamespace(line_id="_d_tx_count")],
+            dim_labels=["stores", "tx_count"],
+        )
+        _state["sphere"] = MagicMock()
+        _state["sphere"]._sphere.lines = {}
+        _state["sphere"]._sphere.patterns = {"customer_pattern": pattern}
+        _state["navigator"] = navigator_mock
+        _state["engine"] = MagicMock()
+        _state["manifest"] = MagicMock()
+        _state["session"] = _mock_session_with_reader()
+        result = json.loads(find_common_relations("CUST-0001", "CUST-0002", "customer_pattern"))
+        assert result["common_dim_lines"] == ["tx_count"]
+        assert "_d_" not in result["interpretation"]
+        assert result["interpretation"].endswith("tx_count")
+        for k in list(_state.keys()):
+            _state[k] = None
+
 
 def _make_centroid_state():
     """Build _state mocks for centroid_map tests with 3 groups (3 pairwise distances)."""
@@ -2346,6 +2376,25 @@ class TestPassiveScanInterpretation:
         assert "src_b" in interp and "src_c" in interp
         assert "cross-pattern discrepancy" in interp
 
+    def test_source_without_geometry_has_no_delta_norm_field(self, monkeypatch):
+        """A graph or rule source measured no geometry: no max_delta_norm, not a 0.0."""
+        from hypertopos_mcp.tools.analysis import passive_scan
+
+        hit = self._make_hit(
+            "ACC-1",
+            {
+                "geo": {"anomalous_count": 1, "max_delta_norm": 4.5},
+                "geo_graph": {"anomalous_count": 1, "max_delta_norm": None},
+            },
+        )
+        self._setup_scanner(monkeypatch, [hit], {"geo": 1, "geo_graph": 1})
+
+        sources = json.loads(passive_scan(home_line_id="account", threshold=1))["hits"][0][
+            "sources"
+        ]
+        assert sources["geo"]["max_delta_norm"] == 4.5
+        assert "max_delta_norm" not in sources["geo_graph"]
+
     def test_interpretation_full_match(self, monkeypatch):
         """flagged_count=3, n_sources=3 → coordinated multi-pattern anomaly hint."""
         from hypertopos_mcp.tools.analysis import passive_scan
@@ -2454,6 +2503,7 @@ class TestFindDriftingEntities:
 
         session_mock = MagicMock()
         session_mock._reader = reader_mock
+        nav_mock.temporal_untracked_dims.return_value = []
 
         _state["navigator"] = nav_mock
         _state["sphere"] = sphere_mock
@@ -2487,7 +2537,6 @@ class TestFindDriftingEntities:
             {
                 "primary_key": "CUST-001",
                 "displacement": 0.42,
-                "displacement_current": 0.38,
                 "path_length": 0.50,
                 "ratio": 0.84,
                 "num_slices": 3,
@@ -2495,8 +2544,8 @@ class TestFindDriftingEntities:
                 "last_timestamp": "2024-06-01T00:00:00+00:00",
                 "delta_norm_first": 0.3,
                 "delta_norm_last": 0.7,
-                "dimension_diffs": [],
-                "dimension_diffs_current": [],
+                "dimension_diffs": {"amount": 0.42},
+                "saturated_dims": [],
             }
         ]
 
@@ -2506,6 +2555,27 @@ class TestFindDriftingEntities:
             result = json.loads(find_drifting_entities("customer_pattern"))
             assert "note" not in result
             assert result["count"] == 1
+        finally:
+            for k in list(_state.keys()):
+                _state[k] = None
+
+    def test_untracked_dims_reported_once_at_top_level(self):
+        from hypertopos_mcp.server import _state
+        from hypertopos_mcp.tools.analysis import find_drifting_entities
+
+        nav_mock = MagicMock()
+        nav_mock.π9_attract_drift.return_value = [
+            {"primary_key": k, "displacement": 1.0, "dimension_diffs": {"amount": 1.0}}
+            for k in ("A", "B")
+        ]
+        self._make_drift_state(nav_mock)
+        nav_mock.temporal_untracked_dims.return_value = ["pagerank", "balance_trend"]
+
+        try:
+            result = json.loads(find_drifting_entities("customer_pattern"))
+            assert result["untracked_dims"] == ["pagerank", "balance_trend"]
+            assert all("untracked_dims" not in r for r in result["results"])
+            nav_mock.temporal_untracked_dims.assert_called_once_with("customer_pattern")
         finally:
             for k in list(_state.keys()):
                 _state[k] = None
@@ -2834,6 +2904,13 @@ def _make_anomaly_note_state(geo_table):
 # TestAggregateZeroResultsNote removed — now tested in core
 
 
+def _all_slices_active(nav_mock: MagicMock) -> None:
+    """Mocked navigators report every slice of a solid as active."""
+    nav_mock.solid_active_mask.side_effect = lambda solid, _pattern: np.ones(
+        len(solid.slices), dtype=bool
+    )
+
+
 class TestDiveSolid:
     """Tests for dive_solid MCP tool — timestamp parameter wiring."""
 
@@ -2855,6 +2932,7 @@ class TestDiveSolid:
                 )
 
         nav_mock.π3_dive_solid = fake_dive
+        _all_slices_active(nav_mock)
         pattern_mock = MagicMock()
         pattern_mock.theta_norm = 2.5
         _state["sphere"] = MagicMock()
@@ -2916,35 +2994,61 @@ class TestDiveSolid:
         with pytest.raises(ValueError):
             dive_solid("CUST-0001", "customer_pattern", timestamp="not-a-date")
 
-    def test_forecast_current_delta_norm_uses_base_polygon(self):
-        """forecast.current_delta_norm must reflect the base_polygon delta_norm,
-        not the norm of the last deformation slice's delta_snapshot."""
+    def test_forecast_built_from_the_dived_solid(self):
+        """dive_solid hands the solid it built to solid_forecast (no second build)."""
         from hypertopos_mcp.server import _state
         from hypertopos_mcp.tools.navigation import dive_solid
 
         solid = _make_solid()
-        # base_polygon.delta_norm = norm([0.3, -0.2]) ≈ 0.3606
-        expected = round(float(solid.base_polygon.delta_norm), 4)
         self._setup(solid)
         nav_mock = _state["navigator"]
         nav_mock.solid_forecast.return_value = {
             "horizon": 1,
             "predicted_delta_norm": 0.4,
-            "current_delta_norm": expected,
-            "forecast_is_anomaly": False,
-            "current_is_anomaly": False,
+            "last_slice_delta_norm": 0.3,
+            "current_is_anomaly": True,
             "reliability": "medium",
         }
         result = json.loads(dive_solid("CUST-0001", "customer_pattern"))
-        forecast = result.get("forecast")
-        assert forecast is not None, "Expected 'forecast' key in result (solid has 3 slices)"
-        assert forecast["current_delta_norm"] == expected
-        # Verify solid_forecast was called with base_polygon.delta_norm
-        nav_mock.solid_forecast.assert_called_once_with(
-            "CUST-0001",
-            "customer_pattern",
-            current_delta_norm=float(solid.base_polygon.delta_norm),
+        assert result["forecast"]["current_is_anomaly"] is True
+        nav_mock.solid_forecast.assert_called_once_with(solid, "customer_pattern")
+        assert "inactive_slice_indices" not in result
+
+    def test_inactive_slices_marked_and_left_out_of_trajectory_shape(self):
+        from hypertopos_mcp.server import _state
+        from hypertopos_mcp.tools.navigation import dive_solid
+
+        norms = [1.0, 9.0, 2.0, 9.0, 3.0]  # 9.0 = windows without events
+        slices = [
+            SolidSlice(
+                slice_index=i,
+                timestamp=datetime(2024, 3, i + 1, tzinfo=UTC),
+                deformation_type="edge",
+                delta_snapshot=np.array([n, 0.0], dtype=np.float32),
+                delta_norm_snapshot=n,
+                pattern_ver=1,
+                changed_property=None,
+                changed_line_id="products",
+                added_edge=None,
+            )
+            for i, n in enumerate(norms)
+        ]
+        solid = Solid(
+            primary_key="CUST-0001",
+            pattern_id="customer_pattern",
+            base_polygon=_make_polygon("CUST-0001"),
+            slices=slices,
         )
+        self._setup(solid)
+        nav_mock = _state["navigator"]
+        nav_mock.solid_active_mask.side_effect = None
+        nav_mock.solid_active_mask.return_value = np.array([True, False, True, False, True])
+        nav_mock.solid_forecast.return_value = None
+        nav_mock.solid_reputation.return_value = None
+        result = json.loads(dive_solid("CUST-0001", "customer_pattern"))
+        assert result["inactive_slice_indices"] == [1, 3]
+        # active norms 1, 2, 3 are monotone; with the 9.0 windows it would be zig-zag
+        assert result["trajectory_shape"] == "linear"
 
 
 class TestDiveSolidTrajectoryShape:
@@ -2985,6 +3089,7 @@ class TestDiveSolidTrajectoryShape:
         nav_mock = MagicMock()
         nav_mock.position = solid
         nav_mock.π3_dive_solid = MagicMock()
+        _all_slices_active(nav_mock)
         nav_mock.solid_forecast.return_value = None
         nav_mock.solid_reputation.return_value = None
 
@@ -3052,6 +3157,7 @@ class TestDiveSolidStaleForecast:
         nav_mock = MagicMock()
         nav_mock.position = solid
         nav_mock.π3_dive_solid = MagicMock()
+        _all_slices_active(nav_mock)
         pattern_mock = MagicMock()
         pattern_mock.theta_norm = 2.5
         _state["sphere"] = MagicMock()
@@ -3166,6 +3272,7 @@ class TestDiveSolidBasePolygonNote:
         nav_mock = MagicMock()
         nav_mock.position = solid
         nav_mock.π3_dive_solid = MagicMock()
+        _all_slices_active(nav_mock)
         pattern_mock = MagicMock()
         pattern_mock.theta_norm = 2.5
         _state["sphere"] = MagicMock()
@@ -3416,8 +3523,8 @@ def test_get_polygon_on_calibrated_pattern_reports_score_not_theta(open_berka_sp
     assert set(result["score_delta"]) == set(pattern.score_dims)
 
 
-def test_get_solid_includes_theta_norm(open_berka_sphere):
-    """get_solid response must include theta_norm for the requested pattern."""
+def test_get_solid_omits_theta_norm_on_a_calibrated_pattern(open_berka_sphere):
+    """theta decides nothing on a calibrated pattern, so get_solid reports no theta_norm."""
     import json
 
     from hypertopos_mcp.tools.geometry import get_solid
@@ -3425,9 +3532,8 @@ def test_get_solid_includes_theta_norm(open_berka_sphere):
 
     goto("1", "accounts")
     result = json.loads(get_solid("account_behavior_pattern"))
-    assert "theta_norm" in result, "theta_norm missing from get_solid response"
-    assert isinstance(result["theta_norm"], float)
-    assert result["theta_norm"] > 0.0
+    assert "theta_norm" not in result
+    assert "base_polygon" in result
 
 
 class TestGetSolidForecast:
@@ -3447,7 +3553,8 @@ class TestGetSolidForecast:
         assert "forecast" in result, "get_solid should include forecast when num_slices >= 3"
 
     def test_get_solid_stale_forecast_warning(self, open_berka_sphere):
-        """get_solid propagates stale_forecast_warning for old data."""
+        """Staleness is measured against the population's latest data, not today:
+        decades-old data whose history reaches the data end is not stale."""
         import json
 
         from hypertopos_mcp.tools.geometry import get_solid
@@ -3457,9 +3564,9 @@ class TestGetSolidForecast:
         raw = get_solid("account_behavior_pattern")
         result = json.loads(raw)
         assert result["num_slices"] >= 3, "precondition: entity 2 must have >= 3 slices"
-        assert "stale_forecast_warning" in result, (
-            "Berka data is decades old — stale_forecast_warning expected"
-        )
+        assert "forecast" in result
+        warning = result.get("stale_forecast_warning")
+        assert warning is None or "days before the latest data" in warning
 
     def test_get_solid_no_forecast_when_few_slices(self, open_berka_sphere):
         """get_solid omits forecast for event pattern (0 slices)."""
@@ -3858,13 +3965,14 @@ def test_dive_solid_base_polygon_edges_have_properties(open_berka_sphere, monkey
     )
 
 
-def test_dive_solid_includes_theta_norm(open_berka_sphere):
-    """dive_solid response must include theta_norm for the requested pattern."""
+def test_dive_solid_omits_theta_norm_on_a_calibrated_pattern(open_berka_sphere):
+    """theta decides nothing on a calibrated pattern, so dive_solid reports no theta_norm."""
     from hypertopos_mcp.tools.navigation import dive_solid, goto
 
     goto("2", "accounts")
     result = json.loads(dive_solid("2", "account_behavior_pattern"))
-    assert "theta_norm" in result, "theta_norm missing from dive_solid response"
+    assert "theta_norm" not in result
+    assert "base_polygon" in result
 
 
 class TestCheckAlerts:
@@ -4094,7 +4202,7 @@ class TestSphereOverviewProfilingAlerts:
         assert alert["p75"] == 32.0
 
     def test_moderate_ratio_produces_alert(self):
-        """max/p99 between 1.5 and 3.0 → moderate alert."""
+        """max/p99 between 1.5 and 3.0 → medium alert."""
         from hypertopos_mcp.tools.observability import sphere_overview
 
         ed = MagicMock()
@@ -4117,7 +4225,7 @@ class TestSphereOverviewProfilingAlerts:
         assert "profiling_alerts" in entry
         alert = entry["profiling_alerts"][0]
         assert alert["ratio"] > 1.5
-        assert "moderate" in alert["alert"]
+        assert alert["alert"].startswith("medium cluster")
 
     def test_no_alert_when_ratio_below_threshold(self):
         """max/p99 <= 1.5 → no profiling_alerts."""
@@ -4479,22 +4587,18 @@ class TestAnomalySummaryTopDrivingWeighted:
             {"delta": [0.0, 1.0], "count": 5, "label": "B", "pct": 83.3},
         ]
         top_driving = [
-            {"dim": 0, "label": "dim_0", "mean_contribution_pct": 84.4},
-            {"dim": 1, "label": "dim_1", "mean_contribution_pct": 15.6},
+            {"dim": "dim_0", "pct_of_total": 84.4},
+            {"dim": "dim_1", "pct_of_total": 15.6},
         ]
         self._setup(clusters, top_driving_dimensions=top_driving)
         result = json.loads(anomaly_summary("test_pat"))
         dims = result["top_driving_dimensions"]
 
         # dim_0 should be first and dominant
-        assert dims[0]["dim"] == 0
-        assert dims[0]["label"] == "dim_0"
-        assert dims[0]["mean_contribution_pct"] == 84.4
+        assert dims[0] == {"dim": "dim_0", "pct_of_total": 84.4}
 
         # dim_1 should be second
-        assert dims[1]["dim"] == 1
-        assert dims[1]["label"] == "dim_1"
-        assert dims[1]["mean_contribution_pct"] == 15.6
+        assert dims[1] == {"dim": "dim_1", "pct_of_total": 15.6}
 
     def test_all_zero_deltas_no_driving_dimensions(self):
         """When core returns no top_driving_dimensions, MCP omits it."""
@@ -4567,45 +4671,28 @@ class TestOpenSphereForceReload:
 
         assert reload_called == []
 
-    def test_reload_hypertopos_modules_reloads_present_modules(self, monkeypatch):
-        """_reload_hypertopos_modules reloads all hypertopos.* modules in sys.modules."""
+    def test_reload_reimports_the_library_then_reloads_the_mcp_layer(self, monkeypatch):
+        """The library is imported afresh first; the MCP modules reload deepest first."""
         import importlib
         import sys
         from unittest.mock import patch
 
         import hypertopos_mcp.server as server_mod
 
-        # Save the real HyperSphere before _reload_hypertopos_modules overwrites it
-        # via `from hypertopos.sphere import HyperSphere` (the last line of that fn).
-        # Without this restore, the global `server_mod.HyperSphere` stays as a MagicMock
-        # and all subsequent _do_open_sphere calls return mocked spheres.
-        original_HyperSphere = server_mod.HyperSphere
-
-        fake_deep = MagicMock()  # simulates hypertopos.model.objects (2 dots)
-        fake_root = MagicMock()  # simulates hypertopos.sphere (1 dot)
-        extra = {
-            "hypertopos.model.objects": fake_deep,
-            "hypertopos.sphere": fake_root,
-        }
-
-        originals = {k: sys.modules.pop(k, None) for k in extra}
-        sys.modules.update(extra)
-
+        original_hyper_sphere = server_mod.HyperSphere
+        calls: list[str] = []
+        monkeypatch.setattr(server_mod, "_reimport_library", lambda: calls.append("library"))
         try:
-            reloaded = []
-            with patch.object(importlib, "reload", side_effect=lambda m: reloaded.append(m)):
+            with patch.object(importlib, "reload", side_effect=lambda m: calls.append(m.__name__)):
                 server_mod._reload_hypertopos_modules()
         finally:
-            server_mod.HyperSphere = original_HyperSphere  # restore the real class
-            for name, orig in originals.items():
-                sys.modules.pop(name, None)
-                if orig is not None:
-                    sys.modules[name] = orig
+            server_mod.HyperSphere = original_hyper_sphere
 
-        # root (fewer dots) comes before leaves (more dots) — dependencies reload before consumers
-        assert fake_deep in reloaded
-        assert fake_root in reloaded
-        assert reloaded.index(fake_root) < reloaded.index(fake_deep)
+        assert calls[0] == "library"
+        assert "hypertopos_mcp.server" not in calls
+        assert "hypertopos_mcp.tools.session" in calls
+        if "hypertopos_mcp.tools" in sys.modules:
+            assert calls.index("hypertopos_mcp.tools.session") < calls.index("hypertopos_mcp.tools")
 
 
 # TestAggregateFilterByKeys removed — now tested in core
@@ -4798,18 +4885,20 @@ def test_get_centroid_map_caps_groups_without_reading_whole_lines(open_berka_sph
     """Property grouping above max_groups: capped in the core, one-column property read."""
     import json
 
-    from hypertopos.storage.reader import GDSReader
-
+    from hypertopos_mcp.server import _state
     from hypertopos_mcp.tools.analysis import get_centroid_map
 
-    real_read_points = GDSReader.read_points
+    # The class of the live reader: a module reload by an earlier test leaves
+    # the shared session on the classes of the old module.
+    reader_cls = type(_state["session"]._reader)
+    real_read_points = reader_cls.read_points
 
     def guarded_read_points(self, line_id, version, *args, **kwargs):
         if line_id == "transactions" and kwargs.get("columns") is None:
             raise AssertionError("whole transactions points table read")
         return real_read_points(self, line_id, version, *args, **kwargs)
 
-    monkeypatch.setattr(GDSReader, "read_points", guarded_read_points)
+    monkeypatch.setattr(reader_cls, "read_points", guarded_read_points)
     result = json.loads(
         get_centroid_map(
             "tx_pattern",
@@ -5055,6 +5144,23 @@ class TestAggregateCountDistinct:
 
         with pytest.raises(RuntimeError, match="same as group_by_line"):
             aggregate("tx_pattern", "accounts", metric="count_distinct:accounts")
+
+    def test_count_distinct_of_the_grouped_line_points_to_the_options_that_answer_it(
+        self, open_berka_sphere
+    ):
+        from hypertopos_mcp.tools.aggregation import aggregate
+
+        with pytest.raises(RuntimeError) as err:
+            aggregate(
+                "tx_pattern",
+                "accounts",
+                group_by_property="accounts:region",
+                metric="count_distinct:accounts",
+            )
+        message = str(err.value)
+        assert "distinct=True" in message
+        assert "get_line_profile" in message
+        assert "not meaningful" not in message
 
     def test_count_distinct_incompatible_with_event_filters(self, open_berka_sphere):
         from hypertopos_mcp.tools.aggregation import aggregate

@@ -21,6 +21,7 @@ _ROWS = [{"primary_key": "A", "score": 1.0}, {"primary_key": "B", "score": 0.5}]
 @pytest.fixture
 def fake_nav():
     nav = MagicMock()
+    nav.temporal_untracked_dims.return_value = []
     saved = {k: _state.get(k) for k in ("navigator", "sphere")}
     _state["navigator"] = nav
     _state["sphere"] = MagicMock()
@@ -56,3 +57,13 @@ def test_timing_wraps_a_bare_list_so_elapsed_ms_is_never_lost() -> None:
     data = json.loads(_record_timing("any_tool", 1.5, json.dumps([1, 2])))
 
     assert data == {"results": [1, 2], "elapsed_ms": 1.5}
+
+
+def test_find_regime_changes_reports_untracked_dims_once(fake_nav) -> None:
+    fake_nav.π12_attract_regime_change.return_value = list(_ROWS)
+    fake_nav.temporal_untracked_dims.return_value = ["pagerank"]
+
+    data = json.loads(observability.find_regime_changes("p"))
+
+    assert data["untracked_dims"] == ["pagerank"]
+    fake_nav.temporal_untracked_dims.assert_called_once_with("p")

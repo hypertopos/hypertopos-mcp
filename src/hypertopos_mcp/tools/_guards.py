@@ -28,13 +28,16 @@ def binary_geometry_note_for_pattern(pattern_id: str) -> str | None:
     return None
 
 
-def dead_dim_indices(pattern_id: str) -> list[int]:
-    """Return dim indices with near-zero delta variance. Delegated to navigator."""
+def dead_dim_names(pattern_id: str) -> list[str]:
+    """Labels of dims whose values do not vary (sphere_overview's dead_dim rule)."""
     try:
         from hypertopos_mcp.server import _state
 
         dead: list[int] = _state["navigator"].dead_dim_indices(pattern_id)
-        return dead
+        if not dead:
+            return []
+        labels = _state["sphere"]._sphere.patterns[pattern_id].dim_labels
+        return [labels[i] for i in dead]
     except Exception as exc:
         record_failure("dead_dimensions", exc)
         return []

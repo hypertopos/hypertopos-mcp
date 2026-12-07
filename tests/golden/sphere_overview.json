@@ -1,17 +1,37 @@
 {
   "advice_by_warning_type": {
-    "dominant_dim_mass": "Top-N anomaly ranking is likely single-dim-driven on this dim. Cross-check by inspecting reliability_flags.single_dim_driven incidence among find_anomalies results. If high, the sphere is effectively a one-dim detector; rebalance by splitting the dim into a saturating component + a tail component, or adding correlated dims that capture independent signal.",
-    "negative_space": "Re-declare this dim with kind='bernoulli' (presence/absence) or kind='poisson' (count), or split into a binary 'is_active' dim + a continuous 'value_when_active' dim. As long as it's gaussian, every anomaly score on this dim is geometry noise.",
-    "sparse_dim": "Gaussian z-score assumption is wrong for this dim. Use Bregman divergence with a poisson / bernoulli kind tag instead, or split into a binary 'is_active' dim + a continuous 'value_when_active' dim."
+    "below_scale_floor": "The calibrated score ranks the values, so the verdict still uses this dim; delta_norm-based tools (drift, similarity, clusters, delta_norm) see almost no change on it. Rescale the column (e.g. log or a unit change) so its spread clears the floor.",
+    "dominant_dim_mass": "Top-N anomaly ranking is likely single-dim-driven on this dim. Cross-check by inspecting reliability_flags.single_dim_driven incidence among find_anomalies results. If high, the sphere is effectively a one-dim detector; rebalance by splitting the dim into a saturating component + a tail component, or adding correlated dims that capture independent signal."
+  },
+  "advice_texts": {
+    "t1": "z-score is undefined / explodes; this dim contributes nothing meaningful to delta_norm and silently dilutes other dims' signal. Drop the dim from the pattern, or investigate the data source for missing values / constant column.",
+    "t2": "Not a score dim, so the verdict ignores it; it adds nothing to delta_norm-based tools (clusters, similarity, drift). Drop the dim from the pattern, or investigate the data source for missing values / constant column."
   },
   "cross_pattern_discrepancy": null,
   "patterns": [
     {
       "anomaly_rate": 0.05,
-      "anomaly_rate_source": "delta_norm_scan",
+      "calibration": {
+        "guarantee": "none",
+        "n_ref": 28534,
+        "scope": "global",
+        "status": "ok"
+      },
       "calibration_health": "good",
       "continuous_mode_note": "This pattern uses continuous edge encoding \u2014 centroid_map(group_by_line) and contrast_populations(edge spec) (full profile) are unavailable. Use group_by_property instead.",
       "dim_quality_warnings": [
+        {
+          "advice_ref": "t1",
+          "dim_label": "accounts",
+          "reason": "sigma_diag = 1.00e-02 (at or below the scale floor 0.01) and the values do not vary across the population",
+          "type": "dead_dim"
+        },
+        {
+          "advice_ref": "t1",
+          "dim_label": "tx_types",
+          "reason": "sigma_diag = 1.00e-02 (at or below the scale floor 0.01) and the values do not vary across the population",
+          "type": "dead_dim"
+        },
         {
           "dim_label": "balance",
           "evidence_value": 0.9874,
@@ -37,7 +57,7 @@
           "ratio": 3.5
         },
         {
-          "alert": "moderate cluster \u2014 use find_anomalies(pattern_id='tx_pattern', rank_by_property='balance') to surface",
+          "alert": "medium cluster \u2014 use find_anomalies(pattern_id='tx_pattern', rank_by_property='balance') to surface",
           "dimension": "balance",
           "entity_line": "transactions",
           "max": 275854.2,
@@ -60,26 +80,25 @@
     },
     {
       "anomaly_rate": 0.0413,
-      "anomaly_rate_source": "is_anomaly",
-      "calibration_health": "good",
+      "calibration": {
+        "guarantee": "marginal",
+        "n_ref": 121,
+        "scope": "global",
+        "status": "ok"
+      },
       "continuous_mode_note": "This pattern uses continuous edge encoding \u2014 centroid_map(group_by_line) and contrast_populations(edge spec) (full profile) are unavailable. Use group_by_property instead.",
       "dim_quality_warnings": [
         {
-          "dim_label": "balance_to_loan",
-          "reason": "median = 0 with p99 = 0.3654 (mostly-zero with rare nonzero; approx fraction zero >=0.75)",
-          "type": "sparse_dim"
+          "advice_ref": "t2",
+          "dim_label": "owner_gender",
+          "reason": "property flag on every row: the values do not vary across the population",
+          "type": "dead_dim"
         },
         {
-          "dim_label": "income_coverage",
-          "reason": "median = 0 with p99 = 24.084 (mostly-zero with rare nonzero; approx fraction zero 0.50-0.75)",
-          "type": "sparse_dim"
-        },
-        {
-          "dim_label": "tx_count",
-          "evidence_value": 0.992,
-          "reason": "p99-tail mass share = 0.9920 (dim drives >70% of population tail variance across 8 dims with percentile coverage)",
-          "threshold": 0.7,
-          "type": "dominant_dim_mass"
+          "advice_ref": "t2",
+          "dim_label": "frequency",
+          "reason": "property flag on every row: the values do not vary across the population",
+          "type": "dead_dim"
         }
       ],
       "dimension_kinds": "poisson x8, bernoulli x2",
@@ -90,7 +109,7 @@
       "pattern_type": "anchor",
       "profiling_alerts": [
         {
-          "alert": "moderate cluster \u2014 use find_anomalies(pattern_id='account_behavior_pattern', rank_by_property='tx_count') to surface",
+          "alert": "medium cluster \u2014 use find_anomalies(pattern_id='account_behavior_pattern', rank_by_property='tx_count') to surface",
           "dimension": "tx_count",
           "entity_line": "accounts",
           "max": 805.0,
@@ -101,50 +120,17 @@
           "ratio": 1.5
         }
       ],
-      "theta_norm": 21.6675,
-      "theta_sensitivity_summary": {
-        "n_cliffs": 0,
-        "stable_band_from": "p91",
-        "stable_band_length": 9,
-        "stable_band_to": "p99",
-        "theta_at_p95": 21.6675
-      },
       "total_entities": 121
     },
     {
       "anomaly_rate": 0.0909,
-      "anomaly_rate_source": "is_anomaly",
-      "calibration_health": "good",
+      "calibration": {
+        "guarantee": "marginal",
+        "n_ref": 121,
+        "scope": "global",
+        "status": "ok"
+      },
       "continuous_mode_note": "This pattern uses continuous edge encoding \u2014 centroid_map(group_by_line) and contrast_populations(edge spec) (full profile) are unavailable. Use group_by_property instead.",
-      "dim_quality_warnings": [
-        {
-          "dim_label": "balance_to_loan",
-          "reason": "median = 0 with p99 = 0.3654 (mostly-zero with rare nonzero; approx fraction zero >=0.75)",
-          "type": "sparse_dim"
-        },
-        {
-          "dim_label": "income_coverage",
-          "reason": "median = 0 with p99 = 24.084 (mostly-zero with rare nonzero; approx fraction zero 0.50-0.75)",
-          "type": "sparse_dim"
-        },
-        {
-          "dim_label": "penalty_interest_count",
-          "reason": "median = 0 with p99 = 13.6 (mostly-zero with rare nonzero; approx fraction zero 0.50-0.75)",
-          "type": "sparse_dim"
-        },
-        {
-          "dim_label": "mean_balance",
-          "evidence_value": 0.9639,
-          "reason": "p99-tail mass share = 0.9639 (dim drives >70% of population tail variance across 6 dims with percentile coverage)",
-          "threshold": 0.7,
-          "type": "dominant_dim_mass"
-        },
-        {
-          "dim_label": "penalty_interest_count",
-          "reason": "p50=0 with declared gaussian kind (empirical distribution is point-mass-at-zero, approx fraction zero 0.50-0.75; gaussian z-score is wrong for this dim \u2014 it sits at the mode of the distribution, not the tail)",
-          "type": "negative_space"
-        }
-      ],
       "dimension_kinds": "gaussian x6, bernoulli x2",
       "geometry_mode": "mixed",
       "has_temporal": true,
@@ -153,7 +139,7 @@
       "pattern_type": "anchor",
       "profiling_alerts": [
         {
-          "alert": "moderate cluster \u2014 use find_anomalies(pattern_id='account_stress_pattern', rank_by_property='balance_volatility') to surface",
+          "alert": "medium cluster \u2014 use find_anomalies(pattern_id='account_stress_pattern', rank_by_property='balance_volatility') to surface",
           "dimension": "balance_volatility",
           "entity_line": "accounts_stress",
           "max": 71.7342,
@@ -164,38 +150,28 @@
           "ratio": 2.3
         }
       ],
-      "theta_norm": 20.656,
-      "theta_sensitivity_summary": {
-        "n_cliffs": 0,
-        "stable_band_from": "p90",
-        "stable_band_length": 10,
-        "stable_band_to": "p99",
-        "theta_at_p95": 32.7657
-      },
       "total_entities": 121
     },
     {
       "anomaly_rate": 0.0667,
-      "anomaly_rate_source": "is_anomaly",
-      "calibration_health": "good",
+      "calibration": {
+        "guarantee": "marginal",
+        "n_ref": 45,
+        "scope": "global",
+        "status": "ok"
+      },
       "continuous_mode_note": "This pattern uses continuous edge encoding \u2014 centroid_map(group_by_line) and contrast_populations(edge spec) (full profile) are unavailable. Use group_by_property instead.",
       "dim_quality_warnings": [
         {
-          "dim_label": "penalty_interest_count",
-          "reason": "median = 0 with p99 = 14.0 (mostly-zero with rare nonzero; approx fraction zero 0.50-0.75)",
-          "type": "sparse_dim"
+          "dim_label": "min_balance",
+          "reason": "sigma_diag = 1.00e-02 (at the scale floor 0.01) while the values vary: their spread is smaller than the floor",
+          "type": "below_scale_floor"
         },
         {
-          "dim_label": "mean_balance",
-          "evidence_value": 0.9915,
-          "reason": "p99-tail mass share = 0.9915 (dim drives >70% of population tail variance across 7 dims with percentile coverage)",
-          "threshold": 0.7,
-          "type": "dominant_dim_mass"
-        },
-        {
-          "dim_label": "penalty_interest_count",
-          "reason": "p50=0 with declared gaussian kind (empirical distribution is point-mass-at-zero, approx fraction zero 0.50-0.75; gaussian z-score is wrong for this dim \u2014 it sits at the mode of the distribution, not the tail)",
-          "type": "negative_space"
+          "advice_ref": "t2",
+          "dim_label": "loan_status",
+          "reason": "property flag on every row: the values do not vary across the population",
+          "type": "dead_dim"
         }
       ],
       "dimension_kinds": "gaussian x8, bernoulli x1",
@@ -206,7 +182,7 @@
       "pattern_type": "anchor",
       "profiling_alerts": [
         {
-          "alert": "moderate cluster \u2014 use find_anomalies(pattern_id='loan_stress_pattern', rank_by_property='balance_volatility') to surface",
+          "alert": "medium cluster \u2014 use find_anomalies(pattern_id='loan_stress_pattern', rank_by_property='balance_volatility') to surface",
           "dimension": "balance_volatility",
           "entity_line": "loan_accounts",
           "max": 12.8818,
@@ -217,19 +193,16 @@
           "ratio": 1.6
         }
       ],
-      "theta_norm": 18.6399,
-      "theta_sensitivity_summary": {
-        "n_cliffs": 0,
-        "stable_band_from": "p90",
-        "stable_band_length": 10,
-        "stable_band_to": "p99",
-        "theta_at_p95": 32.5112
-      },
       "total_entities": 45
     },
     {
       "anomaly_rate": 0.0502,
-      "anomaly_rate_source": "delta_norm_scan",
+      "calibration": {
+        "guarantee": "none",
+        "n_ref": 1614,
+        "scope": "global",
+        "status": "ok"
+      },
       "calibration_health": "good",
       "continuous_mode_note": "This pattern uses continuous edge encoding \u2014 centroid_map(group_by_line) and contrast_populations(edge spec) (full profile) are unavailable. Use group_by_property instead.",
       "dim_quality_warnings": [
@@ -258,7 +231,7 @@
           "ratio": 3.1
         },
         {
-          "alert": "moderate cluster \u2014 use find_anomalies(pattern_id='account_bank_pairs_pattern', rank_by_property='pair_sum_amount') to surface",
+          "alert": "medium cluster \u2014 use find_anomalies(pattern_id='account_bank_pairs_pattern', rank_by_property='pair_sum_amount') to surface",
           "dimension": "pair_sum_amount",
           "entity_line": "account_bank_pairs",
           "max": 3782193.6,

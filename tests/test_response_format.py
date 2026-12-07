@@ -96,7 +96,15 @@ def test_sphere_overview_hoists_warning_advice_and_drops_alert_pattern_id(
     alerts = [a for p in result["patterns"] for a in p.get("profiling_alerts", [])]
     assert warnings and alerts, "fixture sphere should raise warnings and alerts"
     advice = result["advice_by_warning_type"]
-    assert all("advice" not in w and w["type"] in advice for w in warnings)
+    # A type with one advice text is hoisted; a type whose advice differs
+    # (e.g. calibrated vs theta patterns) sends each text once through
+    # advice_texts, referenced by advice_ref.
+    texts = result.get("advice_texts", {})
+    assert advice and texts
+    for w in warnings:
+        assert "advice" not in w
+        assert (w["type"] in advice) != ("advice_ref" in w)
+        assert "advice_ref" not in w or w["advice_ref"] in texts
     assert all("pattern_id" not in a for a in alerts)
 
 

@@ -1,4 +1,18 @@
 {
+  "calibration": {
+    "account_behavior_pattern": {
+      "guarantee": "marginal",
+      "n_ref": 121,
+      "scope": "global",
+      "status": "ok"
+    },
+    "account_stress_pattern": {
+      "guarantee": "marginal",
+      "n_ref": 121,
+      "scope": "global",
+      "status": "ok"
+    }
+  },
   "hits": [
     {
       "interpretation_ref": "t1",
@@ -8,12 +22,14 @@
         "account_behavior_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.1409,
+          "conformal_p": 0.03278688,
           "max_delta_norm": 34.3107,
           "related_count": 1
         },
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.4843,
+          "conformal_p": 0.03278688,
           "max_delta_norm": 6.4546,
           "related_count": 1
         }
@@ -28,12 +44,14 @@
         "account_behavior_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.0664,
+          "conformal_p": 0.04098361,
           "max_delta_norm": 34.3011,
           "related_count": 1
         },
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.3082,
+          "conformal_p": 0.04918033,
           "max_delta_norm": 4.8114,
           "related_count": 1
         }
@@ -47,6 +65,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.7853,
+          "conformal_p": 0.01639344,
           "max_delta_norm": 20.656,
           "related_count": 1
         }
@@ -60,6 +79,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.6092,
+          "conformal_p": 0.02459016,
           "max_delta_norm": 46.9703,
           "related_count": 1
         }
@@ -73,6 +93,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.3874,
+          "conformal_p": 0.04098361,
           "max_delta_norm": 5.5111,
           "related_count": 1
         }
@@ -86,6 +107,7 @@
         "account_behavior_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.3722,
+          "conformal_p": 0.01639344,
           "max_delta_norm": 21.6675,
           "related_count": 1
         }
@@ -99,6 +121,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.2413,
+          "conformal_p": 0.05737705,
           "max_delta_norm": 22.9088,
           "related_count": 1
         }
@@ -112,6 +135,7 @@
         "account_behavior_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.2369,
+          "conformal_p": 0.02459016,
           "max_delta_norm": 15.6358,
           "related_count": 1
         }
@@ -125,6 +149,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.1833,
+          "conformal_p": 0.06557377,
           "max_delta_norm": 14.2547,
           "related_count": 1
         }
@@ -138,6 +163,7 @@
         "account_stress_pattern": {
           "anomalous_count": 1,
           "anomaly_intensity": 1.1321,
+          "conformal_p": 0.07377049,
           "max_delta_norm": 101.8591,
           "related_count": 1
         }

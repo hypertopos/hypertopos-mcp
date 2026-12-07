@@ -15,7 +15,7 @@ from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
 
 import hypertopos_mcp.server as _srv
-from hypertopos_mcp._format import json_default, sanitize_for_json
+from hypertopos_mcp._format import attach_calibration, json_default, sanitize_for_json
 from hypertopos_mcp.server import (
     _require_navigator,
     _sample_llm,
@@ -40,13 +40,19 @@ def _step_find_anomalies(params: dict[str, Any]) -> dict[str, Any]:
         rank_by_property=params.get("rank_by_property"),
         rank_order=params.get("rank_order", "desc"),
     )
-    return {
-        "total_anomalies": total,
-        "returned": len(polys),
-        "top_entities": [
-            {"key": p.primary_key, "delta_norm": round(p.delta_norm, 3)} for p in polys[:10]
-        ],
-    }
+    return attach_calibration(
+        {
+            "total_anomalies": total,
+            "returned": len(polys),
+            "top_entities": [
+                {"key": p.primary_key, "conformal_p": p.conformal_p}
+                if p.conformal_p is not None
+                else {"key": p.primary_key, "delta_norm": round(p.delta_norm, 3)}
+                for p in polys[:10]
+            ],
+        },
+        pattern_id,
+    )
 
 
 def _step_detect_trajectory(params: dict[str, Any]) -> dict[str, Any]:
@@ -513,7 +519,7 @@ def _step_attract_boundary(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _step_assess_false_positive(params: dict[str, Any]) -> dict[str, Any]:
-    """Assess anomaly stability via theta perturbation."""
+    """Assess verdict stability by perturbing the boundary (alarm budget or θ)."""
     nav = _state["navigator"]
     result = nav.assess_false_positive(
         params.get("primary_key", ""),
@@ -1408,6 +1414,36 @@ def _dimension_column(pattern_id: str, dim_id: str) -> str | None:
 _LOW_VALUE_WORDS = re.compile(
     r"\b(low|lower|lowest|small|smaller|smallest|few|fewer|fewest|least|minimal|minimum)\b"
 )
+# Words qualifying a dimension phrase are read from this many words before it.
+_QUALIFIER_WINDOW = 3
+
+
+def _rank_order(query_lower: str, dimension: str) -> str:
+    """ "asc" when a low-value word qualifies the dimension's own phrase, else "desc".
+
+    Only the few words right before the dimension's first word count, so "low"
+    in "... penalty interest charges and low balance" does not turn a penalty
+    ranking upside down.
+    """
+    words = re.findall(r"\w+", query_lower)
+    dim_words = {w for w in dimension.split() if len(w) > 3}
+    for i, w in enumerate(words):
+        if w in dim_words:
+            window = " ".join(words[max(0, i - _QUALIFIER_WINDOW) : i])
+            return "asc" if _LOW_VALUE_WORDS.search(window) else "desc"
+    return "desc"
+
+
+def _boundary_step(pattern_ids: list[str]) -> dict[str, Any] | None:
+    """attract_boundary step on the first sphere alias of the given patterns (in order)."""
+    sphere = _state["sphere"]._sphere if _state.get("sphere") else None
+    if not sphere or not sphere.aliases:
+        return None
+    for pid in pattern_ids:
+        for aid, alias in sphere.aliases.items():
+            if alias.base_pattern_id == pid:
+                return {"name": "attract_boundary", "params": {"alias_id": aid, "pattern_id": pid}}
+    return None
 
 
 def _fallback_plan(
@@ -1417,8 +1453,6 @@ def _fallback_plan(
 ) -> dict[str, Any]:
     """Keyword-based plan with investigation templates when sampling unavailable."""
     query_lower = query.lower()
-    # "lowest balance" asks for the bottom of the property ranking.
-    rank_order = "asc" if _LOW_VALUE_WORDS.search(query_lower) else "desc"
     steps = []
 
     # Pick best-matching anchor pattern(s) from query
@@ -1446,6 +1480,8 @@ def _fallback_plan(
 
     # Dimension-aware param enrichment: match query words to dimension names
     matched_dim = _match_dimension(query_lower, matched, patterns_info)
+    # "lowest balance" asks for the bottom of the property ranking.
+    rank_order = _rank_order(query_lower, matched_dim["dimension"]) if matched_dim else "desc"
 
     # Try investigation templates (multi-step chains) — don't early-return,
     # continue to keyword matching so compound queries get both template + keywords
@@ -1708,22 +1744,12 @@ def _fallback_plan(
                     seen_lines.add(el)
                     steps.append({"name": step_name, "params": {"entity_line": el}})
         elif step_name == "attract_boundary":
-            # attract_boundary needs alias_id — pick the first sphere alias as a
-            # representative starting point. If the sphere has no aliases the
-            # tool is unusable in keyword fallback, so skip silently.
-            _sphere = _state["sphere"]._sphere if _state.get("sphere") else None
-            if _sphere and _sphere.aliases:
-                for aid, alias in _sphere.aliases.items():
-                    steps.append(
-                        {
-                            "name": "attract_boundary",
-                            "params": {
-                                "alias_id": aid,
-                                "pattern_id": alias.base_pattern_id,
-                            },
-                        }
-                    )
-                    break  # first alias only
+            # attract_boundary needs alias_id — pick the first alias of a
+            # matched pattern. Without one the tool is unusable in keyword
+            # fallback, so skip silently.
+            boundary = _boundary_step(matched)
+            if boundary is not None:
+                steps.append(boundary)
         else:
             # Run on all matched patterns (multi-pattern scan)
             for pid in matched:
@@ -1843,28 +1869,14 @@ def _fallback_plan(
             }
         )
 
-    # Alias boundary fallback: if sphere has aliases and the keyword loop did
-    # not already add attract_boundary (no boundary/cutting-plane keywords in
-    # the query), add one as a default exploratory step. The keyword path
-    # above handles the explicit-keyword case.
-    _sphere = _state["sphere"]._sphere if _state.get("sphere") else None
-    if (
-        _sphere
-        and _sphere.aliases
-        and "attract_boundary" not in step_names
-        and "attract_boundary" in available
-    ):
-        for aid, alias in _sphere.aliases.items():
-            steps.append(
-                {
-                    "name": "attract_boundary",
-                    "params": {
-                        "alias_id": aid,
-                        "pattern_id": alias.base_pattern_id,
-                    },
-                }
-            )
-            break  # first alias only
+    # Alias boundary fallback: if the keyword loop did not already add
+    # attract_boundary (no boundary/cutting-plane keywords in the query), add
+    # one as a default exploratory step — only on an alias of the pattern the
+    # query is about. The keyword path above handles the explicit-keyword case.
+    if "attract_boundary" not in step_names and "attract_boundary" in available:
+        boundary = _boundary_step([default_pattern])
+        if boundary is not None:
+            steps.append(boundary)
 
     rationale = (
         "keyword-based fallback with investigation hints"

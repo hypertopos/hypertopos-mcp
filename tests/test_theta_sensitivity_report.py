@@ -38,6 +38,13 @@ def fake_nav():
     # _require_navigator → _require_sphere demands a non-None sphere; the tool
     # itself does not read the sphere object, so a sentinel suffices.
     _state["sphere"] = MagicMock()
+    _state["sphere"]._sphere.patterns = {"account_pattern": MagicMock(score_dims=())}
+    nav.calibration_state.return_value = {
+        "status": "ok",
+        "guarantee": "none",
+        "scope": "global",
+        "n_ref": 1000,
+    }
     yield nav
     _state["navigator"] = saved_nav
     _state["sphere"] = saved_sphere
@@ -171,3 +178,12 @@ def test_returns_json_error_on_calibration_not_found(fake_nav):
     assert "error" in parsed
     assert "garbage-collected" in parsed["error"]
     assert parsed["pattern_id"] == "account_pattern"
+
+
+@pytest.mark.parametrize("tool", [theta_sensitivity, theta_sensitivity_report])
+def test_calibrated_pattern_is_refused_before_the_sweep(fake_nav, tool):
+    # theta does not decide is_anomaly on a calibrated pattern: no theta count competes.
+    _state["sphere"]._sphere.patterns = {"account_pattern": MagicMock(score_dims=("a",))}
+    parsed = json.loads(tool("account_pattern"))
+    assert "anomaly_percentile" in parsed["error"]
+    fake_nav.theta_sensitivity.assert_not_called()

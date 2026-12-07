@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from datetime import date, time
 from typing import Any
@@ -85,11 +86,21 @@ def sanitize_for_json(obj: Any) -> Any:
 _DIM_EDGE_CONSTANTS = {"point_key": "", "status": "alive", "direction": "out", "is_jumpable": False}
 
 
-def compact_dim_edges(item: dict[str, Any]) -> None:
-    """Replace dim-line edges (no point key) by one ``dim_edges`` list of line ids.
+def dim_line_names(pattern: Any) -> dict[str, str]:
+    """``{line_id: dim label}`` for a pattern's relations: the name the pattern gives
+    each dimension line (a derived dimension's bare name, as in ``dim_labels``)."""
+    return {
+        r.line_id: label for r, label in zip(pattern.relations, pattern.dim_labels, strict=False)
+    }
 
-    Lossless: applied only when every such edge carries the same constant fields
-    (empty ``point_key``, alive, out, not jumpable); entity edges stay in ``edges``.
+
+def compact_dim_edges(item: dict[str, Any], dim_names: Mapping[str, str] | None = None) -> None:
+    """Replace dim-line edges (no point key) by one ``dim_edges`` list of dim names.
+
+    Each line id is named by ``dim_names`` (see ``dim_line_names``) when it has an
+    entry, else kept. Lossless: applied only when every such edge carries the same
+    constant fields (empty ``point_key``, alive, out, not jumpable); entity edges
+    stay in ``edges``.
     """
     edges = item.get("edges") or []
     dim = [e for e in edges if not e.get("point_key")]
@@ -99,7 +110,8 @@ def compact_dim_edges(item: dict[str, Any]) -> None:
         for e in dim
     ):
         return
-    item["dim_edges"] = [e["line_id"] for e in dim]
+    names = dim_names or {}
+    item["dim_edges"] = [names.get(e["line_id"], e["line_id"]) for e in dim]
     rest = [e for e in edges if e.get("point_key")]
     if rest:
         item["edges"] = rest
@@ -162,17 +174,13 @@ def truncate_long_lists(entries: list[dict[str, Any]], limit: int = 10) -> dict[
     return cut
 
 
-def drop_positional_deltas(
-    polygons: list[dict[str, Any]], clusters: list[dict[str, Any]] | None = None
-) -> bool:
-    """Compact mode: drop ``delta`` where a labelled form exists (``anomaly_dimensions`` on a
-    polygon, ``label`` on a cluster). Returns True when anything was dropped.
+def drop_positional_deltas(polygons: list[dict[str, Any]]) -> bool:
+    """Compact mode: drop a polygon's ``delta`` where its labelled ``anomaly_dimensions``
+    exist. Returns True when anything was dropped.
     """
     dropped = False
-    for item, labelled in [(p, "anomaly_dimensions") for p in polygons] + [
-        (c, "label") for c in clusters or []
-    ]:
-        if labelled in item and item.pop("delta", None) is not None:
+    for poly in polygons:
+        if "anomaly_dimensions" in poly and poly.pop("delta", None) is not None:
             dropped = True
     return dropped
 
@@ -233,17 +241,23 @@ def drop_numeric_properties(item: dict[str, Any]) -> list[str]:
 
 
 def compact_polygon(
-    item: dict[str, Any], labels: list[str], pattern_id: str, *, text_properties_only: bool = True
+    item: dict[str, Any],
+    labels: list[str],
+    pattern_id: str,
+    *,
+    text_properties_only: bool = True,
+    dim_names: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compact mode for one serialised polygon, in place; returns its ``omitted`` entries.
 
     Drops the constant ``type`` and the echoed ``pattern_id``, folds dim-line edges
-    into ``dim_edges``, replaces the positional ``delta`` with a labelled
-    ``delta_by_dim`` map (when labels are unique) and, with ``text_properties_only``,
-    keeps only text properties (an event's own amounts stay: they are its data).
+    into ``dim_edges`` (named by ``dim_names``), replaces the positional ``delta``
+    with a labelled ``delta_by_dim`` map (when labels are unique) and, with
+    ``text_properties_only``, keeps only text properties (an event's own amounts
+    stay: they are its data).
     """
     slim_polygons([item], pattern_id)
-    compact_dim_edges(item)
+    compact_dim_edges(item, dim_names)
     omitted: dict[str, Any] = {}
     by_dim = labelled(item.get("delta") or [], labels)
     if by_dim is not None:
@@ -257,7 +271,9 @@ def compact_polygon(
     return omitted
 
 
-def compact_solid(solid: dict[str, Any], labels: list[str]) -> dict[str, Any]:
+def compact_solid(
+    solid: dict[str, Any], labels: list[str], dim_names: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     """Compact mode for a serialised Solid, in place; returns its ``omitted`` entries.
 
     The base polygon is compacted like ``compact_polygon``; slices lose their null
@@ -268,7 +284,7 @@ def compact_solid(solid: dict[str, Any], labels: list[str]) -> dict[str, Any]:
     omitted: dict[str, Any] = {}
     base = solid.get("base_polygon")
     if base:
-        omitted = compact_polygon(base, labels, solid.get("pattern_id", ""))
+        omitted = compact_polygon(base, labels, solid.get("pattern_id", ""), dim_names=dim_names)
     slices = solid.get("slices") or []
     for sl in slices:
         for key in ("changed_property", "changed_line_id"):
@@ -361,3 +377,108 @@ def hoist_repeated_text(
         if item.get(key_field) in hoisted:
             item.pop(text_field, None)
     return hoisted
+
+
+def calibration_of(pattern_id: str) -> dict[str, Any] | None:
+    """The calibration contract behind ``pattern_id``'s verdicts, or None when unreadable.
+
+    ``{status: ok|drift|stale|untested, guarantee: marginal|none, scope:
+    global|group, n_ref, calibrated_at}`` plus ``reason`` (``too_few_rows``)
+    when ``untested``; the values are those of ``hypertopos.engine.verdict``.
+    From the open session's navigator; a failed read is recorded in
+    ``failed_parts`` instead of failing the tool.
+    """
+    from hypertopos_mcp.server import _state
+
+    try:
+        return dict(_state["navigator"].calibration_state(pattern_id))
+    except Exception as exc:
+        record_failure("calibration", exc)
+        return None
+
+
+def attach_calibrations(result: dict[str, Any], pattern_ids: Iterable[str]) -> dict[str, Any]:
+    """Add ``calibration`` keyed by pattern, once, for a result carrying several patterns' verdicts.
+
+    Patterns whose calibration cannot be read are left out (see ``calibration_of``);
+    error envelopes are returned unchanged.
+    """
+    if "error" not in result:
+        states = {pid: s for pid in dict.fromkeys(pattern_ids) if (s := calibration_of(pid))}
+        if states:
+            result["calibration"] = states
+    return result
+
+
+def attach_calibration(result: dict[str, Any], pattern_id: str) -> dict[str, Any]:
+    """Add ``calibration`` (see ``calibration_of``) once, at the top level of ``result``.
+
+    Error envelopes are returned unchanged.
+    """
+    if "error" not in result:
+        state = calibration_of(pattern_id)
+        if state is not None:
+            result["calibration"] = state
+    return result
+
+
+def scope_calibration_to_entity(
+    result: dict[str, Any], pattern_id: str, score_group: str | None
+) -> None:
+    """Narrow ``result["calibration"]`` to one entity of a pattern scored per group.
+
+    ``scope`` names the reference the entity was scored against: ``group`` (its
+    own group's), ``pooled`` (the pool of small groups) or ``global`` (the
+    population's, for a group without a reference; ``score_group`` is then
+    None), and ``n_ref`` is that reference's size. Other patterns are left as
+    they are.
+    """
+    from hypertopos.engine.robust import POOLED_GROUP
+
+    from hypertopos_mcp.server import _state
+
+    state = result.get("calibration")
+    pattern = _state["sphere"]._sphere.patterns.get(pattern_id)
+    if not isinstance(state, dict) or pattern is None or not pattern.score_per_group:
+        return
+    if score_group is None:
+        state["scope"] = "global"
+    else:
+        state["scope"] = "pooled" if score_group == POOLED_GROUP else "group"
+    try:
+        reference = _state["navigator"]._storage.read_reference(pattern_id, group=score_group)
+        state["n_ref"] = int(reference.n_fitted)
+    except Exception as exc:
+        record_failure("calibration.n_ref", exc)
+
+
+def attach_anomaly_dimensions(
+    nav: Any, pattern: Any, polygons: list[Any], serialized: list[dict[str, Any]]
+) -> None:
+    """Add ``anomaly_dimensions`` to each anomalous serialized polygon.
+
+    ``{dim, z, pct_of_total}`` (the split of the calibrated evidence) on a
+    calibrated pattern, ``{dim, delta, pct_of_total}`` (the split of
+    ``delta_norm**2``) on a pattern flagged by theta; percent, top 3 at or over
+    ``DIMENSION_SHARE_CUT_PCT``. ``polygons`` and ``serialized`` are parallel.
+    """
+    from hypertopos.engine.geometry import GDSEngine
+
+    if pattern.score_dims:
+        missing = [
+            poly
+            for poly, sp in zip(polygons, serialized, strict=True)
+            if sp.get("is_anomaly") and getattr(poly, "anomaly_dimensions", None) is None
+        ]
+        if missing:
+            nav._attach_reliability_flags(missing, pattern=pattern)
+    for poly, sp in zip(polygons, serialized, strict=True):
+        if not sp.get("is_anomaly"):
+            continue
+        if pattern.score_dims:
+            # No calibrated split without a stored score_delta: nothing to name.
+            dims = getattr(poly, "anomaly_dimensions", None)
+            if dims is not None:
+                sp["anomaly_dimensions"] = dims
+        else:
+            sp["anomaly_dimensions"] = GDSEngine.anomaly_dimensions(sp["delta"], pattern.dim_labels)

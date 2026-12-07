@@ -33,13 +33,10 @@ def test_patches_the_shared_reader_instance(
 def test_a_later_class_patch_reaches_the_shared_instances(
     open_berka_sphere: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from hypertopos.navigation.navigator import GDSNavigator
-    from hypertopos.storage.reader import GDSReader
-
     from hypertopos_mcp.server import _state
 
-    monkeypatch.setattr(GDSReader, "read_points_batch", _class_patch)
-    monkeypatch.setattr(GDSNavigator, "temporal_hint", _class_patch)
+    monkeypatch.setattr(type(_state["session"]._reader), "read_points_batch", _class_patch)
+    monkeypatch.setattr(type(_state["navigator"]), "temporal_hint", _class_patch)
 
     assert _state["session"]._reader.read_points_batch() == "class patch"
     assert _state["navigator"].temporal_hint() == "class patch"

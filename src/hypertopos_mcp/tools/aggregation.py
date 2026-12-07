@@ -66,7 +66,8 @@ def aggregate(
     entity_filters: filter pattern's own entity line (same syntax as property_filters).
     event_filters: filter event line columns ({"col": {"gt": N}}, {"col": {"in": [...]}}). Null checks: {"col": null}.
     having: post-aggregation filter ({"gt": X, "lt": Y}). missing_edge_to: orphan filter.
-    distinct/collapse_by_property: collapse to property-value groups. pivot_event_field: pivot by event column.
+    distinct=True (with group_by_property): count unique group_by_line entities per property value (entities with >= 1 event); collapse_by_property: aggregate the metric per property value. A plain count of a line's entities per property needs no events: get_line_profile.
+    pivot_event_field: pivot by event column.
     sample_size/sample_pct/seed: sampling. filter_by_keys: scope to specific polygon keys.
     sort: "desc" (default) or "asc". include_properties: add entity props to result rows.
     Returns: per-group metric values, total_groups, total_eligible.

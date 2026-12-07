@@ -80,9 +80,7 @@ def test_record_failure_outside_a_tool_call_is_a_no_op() -> None:
 def test_get_polygon_names_failed_properties_and_temporal_hint(
     open_berka_sphere: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from hypertopos.navigation.navigator import GDSNavigator
-    from hypertopos.storage.reader import GDSReader
-
+    from hypertopos_mcp.server import _state
     from hypertopos_mcp.tools.geometry import get_polygon
     from hypertopos_mcp.tools.navigation import goto
 
@@ -94,8 +92,10 @@ def test_get_polygon_names_failed_properties_and_temporal_hint(
     def broken_hint(*_args: object, **_kwargs: object) -> None:
         raise ValueError("temporal unreadable")
 
-    monkeypatch.setattr(GDSReader, "read_points_batch", broken_batch)
-    monkeypatch.setattr(GDSNavigator, "temporal_hint", broken_hint)
+    # Patch the classes of the live objects: a module reload by an earlier test
+    # in the same worker leaves the session on the classes of the old module.
+    monkeypatch.setattr(type(_state["session"]._reader), "read_points_batch", broken_batch)
+    monkeypatch.setattr(type(_state["navigator"]), "temporal_hint", broken_hint)
     result = json.loads(get_polygon("account_behavior_pattern"))
 
     assert "error" not in result, result
@@ -109,7 +109,7 @@ def test_get_polygon_names_failed_properties_and_temporal_hint(
 
 def test_dead_dimensions_failure_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     from hypertopos_mcp.server import _state, timed
-    from hypertopos_mcp.tools._guards import dead_dim_indices
+    from hypertopos_mcp.tools._guards import dead_dim_names
 
     class BrokenNavigator:
         def dead_dim_indices(self, _pattern_id: str) -> list[int]:
@@ -119,7 +119,7 @@ def test_dead_dimensions_failure_is_named(monkeypatch: pytest.MonkeyPatch) -> No
 
     @timed
     def tool() -> str:
-        return json.dumps({"dead_dimensions": dead_dim_indices("p")})
+        return json.dumps({"dead_dimensions": dead_dim_names("p")})
 
     data = json.loads(tool())
     assert data["dead_dimensions"] == []

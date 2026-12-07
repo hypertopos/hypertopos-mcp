@@ -193,7 +193,7 @@ def test_find_anomalies_chain_pattern_surfaces_aggregated_dim_labels(_chain_sphe
     polygons = parsed.get("polygons") or parsed.get("anomalies") or parsed.get("results") or []
     # Any anomaly entry exposing anomaly_dimensions must use human-readable
     # labels for the aggregated dims. Each entry shape is:
-    #   {"dim": <int_index>, "label": "<dim_name>", ...}
+    #   {"dim": "<dim_name>", "delta": ..., "pct_of_total": ...}
     # F6 regression check on the chain regime path through MCP.
     seen_anomaly_dims = False
     for entry in polygons:
@@ -202,7 +202,7 @@ def test_find_anomalies_chain_pattern_surfaces_aggregated_dim_labels(_chain_sphe
             continue
         seen_anomaly_dims = True
         for d in ad:
-            label = d.get("label") if isinstance(d, dict) else None
+            label = d.get("dim") if isinstance(d, dict) else None
             if not label:
                 continue
             assert not label.startswith("dim_"), (
@@ -241,7 +241,7 @@ def test_anomaly_summary_chain_pattern_does_not_regress_broadcast_bug(_chain_sph
     # exercises the same label-resolution path as anomaly_dimensions but on
     # the population-aggregated summary side.
     tdd = parsed.get("top_driving_dimensions") or []
-    surfaced_labels = {d.get("label") for d in tdd if isinstance(d, dict)}
+    surfaced_labels = {d.get("dim") for d in tdd if isinstance(d, dict)}
     # The synthetic sphere declares find_motif_structuring as the only
     # aggregated source dim → expect both `_mean` and `_max` to surface
     # in top_driving_dimensions when ch_long / ch_overlap trip the dim.
@@ -256,7 +256,7 @@ def test_anomaly_summary_chain_pattern_does_not_regress_broadcast_bug(_chain_sph
     )
     # No placeholder labels.
     for d in tdd:
-        label = d.get("label") if isinstance(d, dict) else None
+        label = d.get("dim") if isinstance(d, dict) else None
         if label:
             assert not label.startswith("dim_"), (
                 f"placeholder label {label!r} leaked in chain pattern summary"

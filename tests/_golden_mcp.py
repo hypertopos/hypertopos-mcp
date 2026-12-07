@@ -54,6 +54,7 @@ VOLATILE_KEYS = frozenset(
         "last_refresh_at",
         "built_at",
         "generated_at",
+        "calibrated_at",
     }
 )
 

@@ -11,8 +11,11 @@ from hypertopos.engine.geometry import GDSEngine
 from mcp.types import ToolAnnotations
 
 from hypertopos_mcp._format import (
+    attach_anomaly_dimensions,
+    attach_calibration,
     compact_polygon,
     compact_solid,
+    dim_line_names,
     drop_positional_deltas,
     json_default,
     record_failure,
@@ -43,12 +46,14 @@ _FULL_RESPONSE = "open_sphere(<path>, response_format='full') returns every fiel
 def get_polygon(pattern_id: str) -> str:
     """What does this entity's polygon look like? Edges and delta at the goto() position.
 
-    Returns: delta vector, delta_norm, is_anomaly, alive edges, temporal_hint (anchor only).
+    Returns: delta vector, delta_norm, is_anomaly, alive edges, temporal_hint (anchor only),
+    calibration.
     Calibrated patterns (non-empty score_dims) add anomaly_score, conformal_p, score_rank_pct
     and score_delta ({dim: rank-Gaussian coordinate} over score_dims); is_anomaly there is
     conformal_p <= 1 - anomaly_percentile/100 and no theta_norm is reported.
-    Other patterns report theta_norm; when anomalous they add witness and repair sets.
-    When anomalous: anomaly_dimensions (largest shape-space |delta| dims).
+    Other patterns report theta_norm (the row's group theta when the pattern has group
+    stats); when anomalous they add witness and repair sets against it.
+    When anomalous: anomaly_dimensions (top 3 {dim, z|delta, pct_of_total %}).
     Endpoint properties of entity edges come in related_properties (one table per line).
     Compact format: delta_by_dim ({dim: value}) instead of the positional delta
     (kept when two dims share a label), dim-line edges folded into dim_edges; anchor
@@ -65,6 +70,7 @@ def get_polygon(pattern_id: str) -> str:
     [enriched] = enrich_polygons([sp], reader, sphere, entity_line_id)
     pattern = sphere.patterns[pattern_id]
     labels = pattern.dim_labels
+    attach_anomaly_dimensions(nav, pattern, [polygon], [enriched])
     if pattern.score_dims:
         # Calibrated score: theta is not the boundary, so no theta-based
         # witness / repair; the scored coordinates come labelled by dim.
@@ -72,18 +78,14 @@ def get_polygon(pattern_id: str) -> str:
             enriched["score_delta"] = {
                 d: float(v) for d, v in zip(pattern.score_dims, polygon.score_delta, strict=True)
             }
-        if enriched.get("is_anomaly"):
-            enriched["anomaly_dimensions"] = GDSEngine.anomaly_dimensions(enriched["delta"], labels)
     else:
-        enriched["theta_norm"] = round(pattern.theta_norm, 4)
+        # The theta the stored verdict was taken against: the row's group theta
+        # on a pattern with group stats, else the population theta.
+        theta_norm = nav._row_theta_norm(pattern, polygon.primary_key)
+        enriched["theta_norm"] = round(theta_norm, 4)
         if enriched.get("is_anomaly"):
-            enriched["anomaly_dimensions"] = GDSEngine.anomaly_dimensions(enriched["delta"], labels)
-            enriched["witness"] = GDSEngine.witness_set(
-                enriched["delta"], pattern.theta_norm, labels
-            )
-            enriched["repair"] = GDSEngine.anti_witness(
-                enriched["delta"], pattern.theta_norm, labels
-            )
+            enriched["witness"] = GDSEngine.witness_set(enriched["delta"], theta_norm, labels)
+            enriched["repair"] = GDSEngine.anti_witness(enriched["delta"], theta_norm, labels)
     # Temporal hint for anchor patterns
     if pattern.pattern_type == "anchor":
         try:
@@ -109,9 +111,11 @@ def get_polygon(pattern_id: str) -> str:
             pattern.dim_labels,
             pattern_id,
             text_properties_only=pattern.pattern_type == "anchor",
+            dim_names=dim_line_names(pattern),
         )
         if omitted:
             enriched["omitted"] = {**omitted, "full_response": _FULL_RESPONSE}
+    attach_calibration(enriched, pattern_id)
     return json.dumps(sanitize_for_json(enriched), indent=2, default=json_default)
 
 
@@ -123,8 +127,13 @@ def get_solid(
     """Build and return the temporal solid for the current Point position (call goto() first).
 
     timestamp_from/timestamp_to: optional ISO-8601 range [from, to) to limit slices.
-    Returns: base polygon (the current state), deformation slices, theta_norm, and
-    forecast (if >=3 slices). Compact format: base polygon as in get_polygon, slices
+    Returns: base polygon (the current state), deformation slices, theta_norm (not on a
+    calibrated pattern),
+    inactive_slice_indices (windows without events; present only when some exist), and
+    forecast (from >=3 active slices). On a calibrated pattern the forecast carries the
+    stored verdict as current_is_anomaly and predicted_delta_norm next to
+    last_slice_delta_norm (both on the slice scale), without a threshold verdict;
+    elsewhere it adds forecast_is_anomaly. Compact format: base polygon as in get_polygon, slices
     without null changed_* fields and with one slice_dim_labels header for their
     positional delta_snapshot vectors (slices may carry fewer dims than the pattern).
     """
@@ -147,20 +156,21 @@ def get_solid(
     if base:
         [enriched_base] = enrich_polygons([base], reader, sphere, entity_line_id)
         ss["base_polygon"] = enriched_base
-    ss["theta_norm"] = round(pattern.theta_norm, 4)
-    # Add forecast when solid has enough temporal slices
-    if len(solid.slices) >= 3:
-        forecast_dict = nav.solid_forecast(
-            solid.base_polygon.primary_key,
-            pattern_id,
-            current_delta_norm=float(solid.base_polygon.delta_norm),
-        )
-        if forecast_dict is not None:
-            if forecast_dict.get("stale_warning"):
-                ss["stale_forecast_warning"] = forecast_dict.pop("stale_warning")
-            ss["forecast"] = forecast_dict
+    if not pattern.score_dims:  # theta decides nothing on a calibrated pattern
+        # The θ the base verdict was taken against (the row's group θ).
+        ss["theta_norm"] = round(nav._row_theta_norm(pattern, solid.primary_key), 4)
+    attach_calibration(ss, pattern_id)
+    mask = nav.solid_active_mask(solid, pattern)
+    if len(mask) and not mask.all():
+        ss["inactive_slice_indices"] = [i for i, keep in enumerate(mask) if not keep]
+    # Forecast from the active slices (None below 3)
+    forecast_dict = nav.solid_forecast(solid, pattern_id)
+    if forecast_dict is not None:
+        if forecast_dict.get("stale_warning"):
+            ss["stale_forecast_warning"] = forecast_dict.pop("stale_warning")
+        ss["forecast"] = forecast_dict
     if active_response_format() == "compact":
-        omitted = compact_solid(ss, pattern.dim_labels)
+        omitted = compact_solid(ss, pattern.dim_labels, dim_line_names(pattern))
         if omitted:
             ss["omitted"] = {**omitted, "full_response": _FULL_RESPONSE}
     return json.dumps(sanitize_for_json(ss), separators=(",", ":"), default=json_default)
@@ -186,9 +196,9 @@ def get_event_polygons(
     sample/sample_pct/seed: random sampling controls.
     Returns: total, returned count, polygon list, properties (each event's own row: amount,
     date, ...) and related_properties (referenced entities, one table per line).
-    Anomalous polygons carry anomaly_dimensions; compact format drops their positional
-    delta (dim_labels is attached while any positional delta remains).
-    For counting/summing, prefer aggregate().
+    Anomalous polygons carry anomaly_dimensions (as in get_polygon); compact format drops
+    their positional delta (dim_labels is attached while any positional delta remains).
+    Also calibration. For counting/summing, prefer aggregate().
     """
     if sample is not None and sample_pct is not None:
         raise RuntimeError("sample and sample_pct are mutually exclusive.")
@@ -259,9 +269,7 @@ def get_event_polygons(
     sphere = _state["sphere"]._sphere
     # The event line holds each polygon's own row (amount, date, ...)
     enriched = enrich_polygons(serialized, reader, sphere, sphere.event_line(pattern_id))
-    for ep in enriched:
-        if ep.get("is_anomaly"):
-            ep["anomaly_dimensions"] = GDSEngine.anomaly_dimensions(ep["delta"], pattern.dim_labels)
+    attach_anomaly_dimensions(nav, pattern, polygons, enriched)
     if active_response_format() == "compact":
         drop_positional_deltas(enriched)
     slim_polygons(enriched, pattern_id)
@@ -288,4 +296,5 @@ def get_event_polygons(
         result["sample_size"] = n_sampled
     if limit_capped_warning:
         result["capped_warning"] = limit_capped_warning
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), separators=(",", ":"))

@@ -45,7 +45,12 @@ def _ensure_berka_synth_sphere() -> Path:
         return _BERKA_SYNTH_SPHERE
     worker_copy = _BERKA_SYNTH_SPHERE.with_name(f"{_BERKA_SYNTH_SPHERE.name}_{worker}")
     shutil.rmtree(worker_copy, ignore_errors=True)
-    shutil.copytree(_BERKA_SYNTH_SPHERE, worker_copy)
+    # Query caches a serial run may have written into the shared sphere are
+    # rebuilt on demand; their deep paths can pass the Windows path limit once
+    # the worker suffix is added, so they are not copied.
+    shutil.copytree(
+        _BERKA_SYNTH_SPHERE, worker_copy, ignore=shutil.ignore_patterns("topology_cache")
+    )
     return worker_copy
 
 

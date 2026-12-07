@@ -48,13 +48,13 @@ def test_passthrough_wires_args_and_returns_json(fake_state):
             {
                 "hypothesis_id": 0,
                 "dim_labels": ["risk_score"],
-                "joint_contribution_pct": 0.55,
+                "joint_contribution_pct": 55.0,
                 "narrative": "risk_score dominates",
             },
             {
                 "hypothesis_id": 1,
                 "dim_labels": ["volume"],
-                "joint_contribution_pct": 0.15,
+                "joint_contribution_pct": 15.0,
                 "narrative": "volume secondary",
             },
         ],
@@ -65,14 +65,14 @@ def test_passthrough_wires_args_and_returns_json(fake_state):
         "E1",
         pattern_id="account_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
         validate=False,
     )
     fake_state.find_diverse_explanations.assert_called_once_with(
         "E1",
         pattern_id="account_pattern",
         n_hypotheses=3,
-        min_contribution_pct=0.10,
+        min_contribution_share=0.10,
         validate=False,
     )
     parsed = json.loads(body)
@@ -96,7 +96,7 @@ def test_sanitises_non_finite_diversity_score_to_null(fake_state):
             {
                 "hypothesis_id": 0,
                 "dim_labels": ["risk_score"],
-                "joint_contribution_pct": 0.92,
+                "joint_contribution_pct": 92.0,
                 "narrative": "single-dim driven",
             },
         ],

@@ -202,3 +202,81 @@ class TestStepFindCounterparties:
         assert call_kwargs is not None
         passed_pattern_id = call_kwargs.kwargs.get("pattern_id")
         assert passed_pattern_id == "explicit_pattern"
+
+
+def _two_pattern_info() -> dict:
+    return {
+        "account_stress_pattern": {
+            "type": "anchor",
+            "entity_line": "accounts_stress",
+            "dimensions": ["penalty_interest_count"],
+            "dimension_ids": [],
+        },
+        "account_behavior_pattern": {
+            "type": "anchor",
+            "entity_line": "accounts",
+            "dimensions": ["tx_count"],
+            "dimension_ids": [],
+        },
+    }
+
+
+def _sphere_with_alias(monkeypatch: pytest.MonkeyPatch, base_pattern_id: str) -> None:
+    from types import SimpleNamespace
+
+    sphere = SimpleNamespace(
+        aliases={"high_activity": SimpleNamespace(base_pattern_id=base_pattern_id)}
+    )
+    monkeypatch.setitem(_state, "sphere", SimpleNamespace(_sphere=sphere))
+    monkeypatch.setitem(_state, "investigation_hints", [])
+
+
+def test_fallback_boundary_step_only_for_aliases_of_the_primary_pattern(monkeypatch):
+    # The query names stress; the behavior pattern only matches on "account".
+    _sphere_with_alias(monkeypatch, "account_behavior_pattern")
+    plan = _fallback_plan(
+        "accounts with financial stress, penalty interest and low minimum balance",
+        ["find_anomalies", "attract_boundary"],
+        _two_pattern_info(),
+    )
+    assert "attract_boundary" not in [s["name"] for s in plan["steps"]]
+
+
+def test_fallback_boundary_step_kept_for_alias_of_the_primary_pattern(monkeypatch):
+    _sphere_with_alias(monkeypatch, "account_stress_pattern")
+    plan = _fallback_plan(
+        "accounts with financial stress, penalty interest and low minimum balance",
+        ["find_anomalies", "attract_boundary"],
+        _two_pattern_info(),
+    )
+    [step] = [s for s in plan["steps"] if s["name"] == "attract_boundary"]
+    assert step["params"] == {"alias_id": "high_activity", "pattern_id": "account_stress_pattern"}
+
+
+def test_fallback_boundary_keyword_skips_aliases_of_unmatched_patterns(monkeypatch):
+    _sphere_with_alias(monkeypatch, "other_pattern")
+    info = {**_two_pattern_info(), "other_pattern": {"type": "anchor", "entity_line": "loans"}}
+    plan = _fallback_plan(
+        "account stress near the boundary",
+        ["find_anomalies", "attract_boundary"],
+        info,
+    )
+    assert "attract_boundary" not in [s["name"] for s in plan["steps"]]
+
+
+def test_find_anomalies_step_reports_conformal_p_on_calibrated(monkeypatch):
+    from types import SimpleNamespace
+
+    from hypertopos_mcp.tools.smart import _step_find_anomalies
+
+    polys = [
+        SimpleNamespace(primary_key="K1", delta_norm=3.2, conformal_p=0.004),
+        SimpleNamespace(primary_key="K2", delta_norm=2.71828, conformal_p=None),
+    ]
+    nav = SimpleNamespace(π5_attract_anomaly=lambda *a, **k: (polys, 2, None, {}))
+    monkeypatch.setitem(_state, "navigator", nav)
+    out = _step_find_anomalies({"pattern_id": "p"})
+    assert out["top_entities"] == [
+        {"key": "K1", "conformal_p": 0.004},
+        {"key": "K2", "delta_norm": 2.718},
+    ]

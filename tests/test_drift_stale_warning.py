@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 
 
 class TestDriftSliceWindowDays:
@@ -62,17 +62,17 @@ class TestDriftStaleForecastWarning:
                 forecast_horizon=3,
             )
         )
-        now = datetime.now(UTC)
-        for entry in result["results"]:
-            if "drift_forecast" not in entry:
-                continue
+        # Staleness is measured against the population's latest data, never the
+        # wall clock: the sphere's data ends years ago, yet an entity whose
+        # history reaches that end is not stale.
+        entries = [e for e in result["results"] if "drift_forecast" in e]
+        data_end_floor = max(datetime.fromisoformat(e["last_timestamp"]) for e in entries)
+        for entry in entries:
+            forecast = entry["drift_forecast"]
             last = datetime.fromisoformat(entry["last_timestamp"])
-            days_ago = (now - last).days
-            if days_ago > 180:
-                assert entry["drift_forecast"]["reliability"] == "low", (
-                    f"{entry['primary_key']}: last_timestamp {days_ago} days ago "
-                    f"but reliability={entry['drift_forecast']['reliability']}"
-                )
-                assert "stale_warning" in entry["drift_forecast"], (
-                    f"{entry['primary_key']}: missing stale_warning"
-                )
+            if (data_end_floor - last).days > 180:
+                assert forecast["reliability"] == "low"
+                assert "stale_warning" in forecast
+            if "stale_warning" in forecast:
+                assert "days before the latest data" in forecast["stale_warning"]
+                assert "days ago" not in forecast["stale_warning"]

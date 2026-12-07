@@ -11,7 +11,10 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from hypertopos_mcp._format import (
+    attach_anomaly_dimensions,
+    attach_calibration,
     compact_solid,
+    dim_line_names,
     drop_positional_deltas,
     json_default,
     project_descriptive,
@@ -171,8 +174,10 @@ def dive_solid(
         ``delta_norm_frozen_pop = 0`` across all slices. Default ``False``
         keeps the existing response shape.
     Returns: base polygon (the entity's current state, as get_polygon), temporal
-    slices (its recorded history, oldest first), reputation, and forecast (if >=3
-    slices). When the slices carry fewer dims than the pattern, the forecast adds
+    slices (its recorded history, oldest first), inactive_slice_indices (windows
+    without events; present only when some exist), reputation, and trajectory_shape
+    and forecast (from >=3 active slices). Forecast fields as in get_solid; on an
+    uncalibrated pattern whose slices carry fewer dims than the pattern, it adds
     forecast_dims and forecast_theta_norm: the prediction is compared with the
     threshold over those same dims. Compact format: as get_solid. After this call
     the position is the Solid; goto(primary_key, line_id) returns to a Point.
@@ -199,37 +204,39 @@ def dive_solid(
     entity_line_id = resolve_entity_line_id(sphere, pattern_id)
     base = ss.get("base_polygon", {})
     enrich_polygons([base], reader, sphere, entity_line_id)
-    ss["theta_norm"] = round(pattern.theta_norm, 4)
+    if not pattern.score_dims:  # theta decides nothing on a calibrated pattern
+        # The θ the base verdict was taken against (the row's group θ).
+        ss["theta_norm"] = round(nav._row_theta_norm(pattern, solid.primary_key), 4)
+    attach_calibration(ss, pattern_id)
     # Add base_polygon_note when temporal history exists
     if solid.slices:
         ss["base_polygon_note"] = (
             "base_polygon is the entity's current state (same as "
             "get_polygon(pattern_id=...)); slices are its recorded history, oldest first."
         )
-    # Add forecast when solid has enough slices
-    if len(solid.slices) >= 3:
-        from hypertopos.engine.topology import local_trajectory_shape
+    mask = nav.solid_active_mask(solid, pattern)
+    if len(mask) and not mask.all():
+        ss["inactive_slice_indices"] = [i for i, keep in enumerate(mask) if not keep]
+    # Trajectory shape and forecast from the active slices (both need >= 3)
+    from hypertopos.engine.topology import local_trajectory_shape
 
-        delta_norms = [float(sl.delta_norm_snapshot) for sl in solid.slices]
-        shape = local_trajectory_shape(delta_norms)
-        if shape is not None:
-            ss["trajectory_shape"] = shape
-
-        forecast_dict = nav.solid_forecast(
-            primary_key,
-            pattern_id,
-            current_delta_norm=float(solid.base_polygon.delta_norm),
-        )
-        if forecast_dict is not None:
-            if forecast_dict.get("stale_warning"):
-                ss["stale_forecast_warning"] = forecast_dict.pop("stale_warning")
-            ss["forecast"] = forecast_dict
+    delta_norms = [
+        float(sl.delta_norm_snapshot) for sl, keep in zip(solid.slices, mask, strict=True) if keep
+    ]
+    shape = local_trajectory_shape(delta_norms)
+    if shape is not None:
+        ss["trajectory_shape"] = shape
+    forecast_dict = nav.solid_forecast(solid, pattern_id)
+    if forecast_dict is not None:
+        if forecast_dict.get("stale_warning"):
+            ss["stale_forecast_warning"] = forecast_dict.pop("stale_warning")
+        ss["forecast"] = forecast_dict
     # Add reputation when temporal history exists
     rep = nav.solid_reputation(primary_key, pattern_id)
     if rep is not None:
         ss["reputation"] = rep
     if active_response_format() == "compact":
-        omitted = compact_solid(ss, pattern.dim_labels)
+        omitted = compact_solid(ss, pattern.dim_labels, dim_line_names(pattern))
         if omitted:
             ss["omitted"] = {
                 **omitted,
@@ -301,7 +308,7 @@ def find_anomalies(
 
     Calibrated patterns (non-empty score_dims): the stored is_anomaly (the calibrated alarm budget), ordered by conformal_p then anomaly_score; radius, metric="Linf", dimension_weights, explicit rank_by, boundary_aware and min_confidence > 0 raise there. Other patterns rank by delta_norm against theta and accept every option.
     Narrow or re-rank: property_filters, rank_by_property + rank_order, missing_edge_to, select="diverse". Region gate: fdr_alpha + fdr_method with fdr_resolution / fdr_temporal_resolution. Page and size: offset, sample_size, summary (None follows response_format, True is smallest). include_emerging appends entities trending toward anomaly. Full parameter notes: tools.md.
-    Returns: polygons (anomaly_score, conformal_p, score_rank_pct, anomaly_dimensions), properties, clusters, total_found, found, ranked_by; then explain_anomaly per entity.
+    Returns: polygons (anomaly_score, conformal_p, score_rank_pct, anomaly_dimensions), properties, clusters, total_found, found, ranked_by, calibration; then explain_anomaly per entity.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
@@ -363,17 +370,7 @@ def find_anomalies(
     else:
         entity_line_id = resolve_entity_line_id(sphere, pattern_id)
         enriched = enrich_polygons(serialized, reader, sphere, entity_line_id)
-    labels = pattern.dim_labels
-    for poly, ep in zip(polygons, enriched, strict=True):
-        if ep.get("is_anomaly"):
-            # Calibrated patterns: the navigator attaches the evidence split.
-            calibrated_dims = getattr(poly, "anomaly_dimensions", None)
-            if calibrated_dims is not None:
-                ep["anomaly_dimensions"] = calibrated_dims
-                continue
-            from hypertopos.engine.geometry import GDSEngine
-
-            ep["anomaly_dimensions"] = GDSEngine.anomaly_dimensions(ep["delta"], labels)
+    attach_anomaly_dimensions(nav, pattern, polygons, enriched)
 
     # M4 additive: attach total_impact + classification per entry. Absent on
     # event-type and calibrated patterns; None per-entry when N<2 or the storage
@@ -403,14 +400,11 @@ def find_anomalies(
     related_properties = tabulate_edge_properties(enriched)
 
     clusters = nav.classify_anomalies(polygons, pattern_id)
-    if summary:
-        for cluster in clusters:
-            cluster.pop("delta", None)
     omitted: dict[str, Any] = {}
     mode = "full" if summary is False else active_response_format()
     if summary is None and mode == "compact":
-        if drop_positional_deltas(enriched, clusters):
-            omitted["delta"] = "polygons and clusters (anomaly_dimensions / labels kept)"
+        if drop_positional_deltas(enriched):
+            omitted["delta"] = "polygons (anomaly_dimensions kept)"
         if properties_table:
             keep = {rank_by_property, *(property_filters or {})} - {None}
             dropped = project_descriptive(properties_table, keep)
@@ -472,6 +466,7 @@ def find_anomalies(
                 f"re-check after the next calibration cycle."
             )
 
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -481,26 +476,20 @@ def anomaly_summary(pattern_id: str, max_clusters: int = 20) -> str:
     """Statistical overview of anomalies: count, rate, percentiles, clusters, top driving dimensions.
 
     max_clusters: cap on anomaly clusters returned (default 20). Set 0 for unlimited.
-    Returns: anomaly_count, anomaly_rate, delta_norm_percentiles, top_driving_dimensions,
-    clusters (compact format drops each cluster's positional delta; its label stays).
+    Returns: total_anomalies, anomaly_rate (null when empty), calibration, delta_norm_percentiles, top_driving_dimensions
+    ({dim, pct_of_total} over every anomaly, >= 5%), clusters (anomalies grouped by their
+    signed top driving dimension — score dims on calibrated patterns — each with label
+    "elevated: X" / "missing: X", count, driver_mean, examples), total_clusters.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
     summary = nav.anomaly_summary(pattern_id, max_clusters=max_clusters)
 
-    # top_driving_dimensions is now computed by navigator.anomaly_summary (core)
-    if active_response_format() == "compact" and drop_positional_deltas(
-        [], summary.get("clusters") or []
-    ):
-        summary["omitted"] = {
-            "delta": "clusters (labels kept)",
-            "full_response": "open_sphere(<path>, response_format='full') returns every field",
-        }
-
     _bgn = binary_geometry_note_for_pattern(pattern_id)
     if _bgn:
         summary["binary_geometry_note"] = _bgn
 
+    attach_calibration(summary, pattern_id)
     return json.dumps(sanitize_for_json(summary), indent=2, default=json_default)
 
 
@@ -522,7 +511,7 @@ def aggregate_anomalies(
     include_keys: include sample entity keys per group (default false).
     sample_size/sample_pct: subsample for large patterns (>500K entities).
     property_filters: narrow the population first, same syntax as find_anomalies ({"col": {"in": ["A", "B"]}}).
-    Returns: per-group anomaly_count and mean_delta_norm, sorted by count desc.
+    Returns: per-group anomaly_count and mean_delta_norm, sorted by count desc; calibration.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
@@ -539,7 +528,7 @@ def aggregate_anomalies(
         keys_per_group=keys_per_group,
         property_filters=property_filters,
     )
-    return json.dumps(sanitize_for_json(result), indent=2)
+    return json.dumps(sanitize_for_json(attach_calibration(result, pattern_id)), indent=2)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -555,7 +544,7 @@ def attract_boundary(
 
     direction: "in" (at risk of leaving), "out" (about to enter), or "both".
     select: "top_norm" (default, rank by score) or "diverse" (submodular facility location — K most diverse representatives with representativeness counts).
-    Returns: entities sorted by |signed_distance| ascending (positive = inside segment), each with delta_norm, score_rank_pct and is_anomaly.
+    Returns: entities sorted by |signed_distance| ascending (positive = inside segment), each with delta_norm, score_rank_pct and is_anomaly; calibration.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
@@ -587,13 +576,16 @@ def attract_boundary(
 
     return json.dumps(
         sanitize_for_json(
-            {
-                "alias_id": alias_id,
-                "pattern_id": pattern_id,
-                "direction": direction,
-                "count": len(results),
-                "results": results,
-            }
+            attach_calibration(
+                {
+                    "alias_id": alias_id,
+                    "pattern_id": pattern_id,
+                    "direction": direction,
+                    "count": len(results),
+                    "results": results,
+                },
+                pattern_id,
+            )
         ),
         indent=2,
     )

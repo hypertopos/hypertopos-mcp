@@ -75,3 +75,22 @@ def test_same_name_from_another_module_does_not_replace(probe_module) -> None:
     mcp.tool()(reload_probe_tool)
 
     assert _served()["version"] == 1
+
+
+def test_library_reimport_binds_the_new_classes() -> None:
+    """A module that imports a name from a deeper module sees the new object."""
+    from hypertopos_mcp.server import _reimport_library
+
+    saved = {
+        n: m for n, m in sys.modules.items() if n == "hypertopos" or n.startswith("hypertopos.")
+    }
+    old_nav = sys.modules["hypertopos.navigation.navigator"].GDSNavigator
+    try:
+        _reimport_library()
+        nav_now = sys.modules["hypertopos.navigation.navigator"].GDSNavigator
+        assert nav_now is not old_nav
+        assert sys.modules["hypertopos.sphere"].GDSNavigator is nav_now
+    finally:
+        for name in [n for n in sys.modules if n == "hypertopos" or n.startswith("hypertopos.")]:
+            del sys.modules[name]
+        sys.modules.update(saved)

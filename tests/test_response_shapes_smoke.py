@@ -59,6 +59,19 @@ def test_compact_polygon_keeps_positional_delta_for_duplicate_labels() -> None:
     assert omitted == {"properties": ["n"]}
 
 
+def test_compact_polygon_names_dim_edges_by_dim_label() -> None:
+    dim_edge = {"point_key": "", "status": "alive", "direction": "out", "is_jumpable": False}
+    item = {
+        "edges": [
+            {"line_id": "_d_tx_count", **dim_edge},
+            {"line_id": "_d_other", **dim_edge},
+        ]
+    }
+    item["delta"] = [1.0]
+    compact_polygon(item, ["tx_count"], "p", dim_names={"_d_tx_count": "tx_count"})
+    assert item["dim_edges"] == ["tx_count", "_d_other"]
+
+
 # ---------------------------------------------------------------- geometry tools
 
 
@@ -99,7 +112,7 @@ def test_get_event_polygons_compact_drops_positional_delta_of_anomalies(compact)
 def test_anomaly_summary_compact_clusters_have_no_positional_delta(compact) -> None:
     out = json.loads(navigation.anomaly_summary(_A, max_clusters=3))
     assert out["clusters"]
-    assert all("delta" not in c and "label" in c for c in out["clusters"])
+    assert all("delta" not in c and "label" in c and "driver_mean" in c for c in out["clusters"])
 
 
 @pytest.mark.parametrize("tool", ["get_solid", "dive_solid"])

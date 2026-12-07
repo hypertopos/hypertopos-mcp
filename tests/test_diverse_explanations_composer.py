@@ -39,6 +39,14 @@ def fake_nav():
     # _require_navigator → _require_sphere demands a non-None sphere; the tool
     # itself does not read the sphere object, so a sentinel suffices.
     _state["sphere"] = MagicMock()
+    # A pattern flagged by theta: theta_norm is part of its response.
+    _state["sphere"]._sphere.patterns.get.return_value = MagicMock(score_dims=())
+    nav.calibration_state.return_value = {
+        "status": "ok",
+        "guarantee": "none",
+        "scope": "global",
+        "n_ref": 100,
+    }
     yield nav
     _state["navigator"] = saved_nav
     _state["sphere"] = saved_sphere

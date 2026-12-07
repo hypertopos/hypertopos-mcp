@@ -64,7 +64,7 @@ class TestCombineAnomalyPvaluesMcp:
 
         payload = combine_anomaly_pvalues(
             pattern_id="account_behavior_pattern",
-            detectors=["delta_norm"],
+            detectors=["pattern_score"],
             sample_size=500,
             top_n=3,
         )
@@ -74,7 +74,7 @@ class TestCombineAnomalyPvaluesMcp:
         # narrowed to {delta_norm}, every entry's per-detector keys must be
         # exactly {delta_norm}.
         for entry in results:
-            assert set(entry["p_per_detector"].keys()) == {"delta_norm"}
+            assert set(entry["p_per_detector"].keys()) == {"pattern_score"}
 
     def test_unknown_pattern_returns_error_envelope(self, open_berka_sphere):
         from hypertopos_mcp.tools.analysis import combine_anomaly_pvalues

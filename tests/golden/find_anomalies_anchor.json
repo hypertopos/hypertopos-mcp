@@ -1,110 +1,61 @@
 {
+  "calibration": {
+    "guarantee": "marginal",
+    "n_ref": 121,
+    "scope": "global",
+    "status": "ok"
+  },
   "clusters": [
     {
       "count": 1,
-      "delta": [
-        -2.0,
-        -20.7,
-        -1.6,
-        1.6,
-        -1.1,
-        -4.0,
-        -2.5,
-        -2.9,
-        0.0,
-        0.0
-      ],
+      "driver_mean": -3.67,
       "examples": [
         "20"
       ],
-      "label": "missing: _d_n_distinct_banks, _d_burst_daily, _d_burst_monthly; elevated: _d_n_operations"
+      "label": "missing: tx_count"
     },
     {
       "count": 1,
-      "delta": [
-        3.0,
-        1.5,
-        0.3,
-        -0.4,
-        -1.1,
-        4.2,
-        9.0,
-        11.5,
-        0.0,
-        0.0
-      ],
+      "driver_mean": 3.67,
       "examples": [
         "42"
       ],
-      "label": "elevated: _d_burst_monthly, _d_burst_weekly, _d_burst_daily; missing: _d_n_standing_orders_derived, _d_n_operations"
+      "label": "elevated: tx_count"
     },
     {
       "count": 1,
-      "delta": [
-        -1.2,
-        -16.3,
-        -0.7,
-        -0.4,
-        -1.1,
-        24.8,
-        16.2,
-        5.6,
-        0.0,
-        0.0
-      ],
+      "driver_mean": 2.0,
       "examples": [
         "85"
       ],
-      "label": "elevated: _d_burst_daily, _d_burst_weekly, _d_burst_monthly; missing: _d_n_distinct_banks, _d_tx_count, _d_n_standing_orders_derived"
+      "label": "elevated: burst_daily"
     },
     {
       "count": 1,
-      "delta": [
-        2.3,
-        1.5,
-        1.2,
-        -0.4,
-        1.6,
-        26.9,
-        17.6,
-        11.5,
-        0.0,
-        0.0
-      ],
+      "driver_mean": 3.65,
       "examples": [
         "93"
       ],
-      "label": "elevated: _d_burst_daily, _d_burst_weekly, _d_burst_monthly; missing: _d_n_operations"
+      "label": "elevated: burst_weekly"
     },
     {
       "count": 1,
-      "delta": [
-        -1.9,
-        -16.3,
-        -1.6,
-        -0.4,
-        -1.1,
-        -4.0,
-        -3.9,
-        -3.5,
-        0.0,
-        0.0
-      ],
+      "driver_mean": -3.67,
       "examples": [
         "36"
       ],
-      "label": "missing: _d_n_distinct_banks, _d_burst_daily, _d_burst_weekly"
+      "label": "missing: burst_monthly"
     }
   ],
   "dim_labels": [
-    "_d_tx_count",
-    "_d_n_distinct_banks",
-    "_d_n_categories",
-    "_d_n_operations",
-    "_d_n_standing_orders_derived",
-    "_d_burst_daily",
-    "_d_burst_weekly",
-    "_d_burst_monthly",
+    "tx_count",
+    "n_distinct_banks",
+    "n_categories",
+    "n_operations",
+    "n_standing_orders_derived",
+    "burst_daily",
+    "burst_weekly",
+    "burst_monthly",
     "owner_gender",
     "frequency"
   ],
@@ -118,17 +69,17 @@
       "anomaly_dimensions": [
         {
           "dim": "n_distinct_banks",
-          "mahal_share": 0.5310657,
+          "pct_of_total": 53.1,
           "z": -3.5857
         },
         {
           "dim": "tx_count",
-          "mahal_share": 0.2030314,
+          "pct_of_total": 20.3,
           "z": -3.6683
         },
         {
           "dim": "burst_daily",
-          "mahal_share": 0.1014665,
+          "pct_of_total": 10.1,
           "z": -2.1637
         }
       ],
@@ -164,17 +115,17 @@
       "anomaly_dimensions": [
         {
           "dim": "tx_count",
-          "mahal_share": 0.5263271,
+          "pct_of_total": 52.6,
           "z": 3.6685
         },
         {
           "dim": "burst_monthly",
-          "mahal_share": 0.1276033,
+          "pct_of_total": 12.8,
           "z": 2.6391
         },
         {
           "dim": "n_standing_orders_derived",
-          "mahal_share": 0.1140666,
+          "pct_of_total": 11.4,
           "z": -0.9215
         }
       ],
@@ -210,17 +161,17 @@
       "anomaly_dimensions": [
         {
           "dim": "n_distinct_banks",
-          "mahal_share": 0.2531854,
+          "pct_of_total": 25.3,
           "z": -1.877
         },
         {
           "dim": "tx_count",
-          "mahal_share": 0.2357943,
+          "pct_of_total": 23.6,
           "z": -1.1305
         },
         {
           "dim": "burst_daily",
-          "mahal_share": 0.2125876,
+          "pct_of_total": 21.3,
           "z": 2.0016
         }
       ],
@@ -256,17 +207,17 @@
       "anomaly_dimensions": [
         {
           "dim": "burst_daily",
-          "mahal_share": 0.4358295,
+          "pct_of_total": 43.6,
           "z": 3.6315
         },
         {
           "dim": "burst_weekly",
-          "mahal_share": 0.3260357,
+          "pct_of_total": 32.6,
           "z": 3.6471
         },
         {
           "dim": "burst_monthly",
-          "mahal_share": 0.09710932,
+          "pct_of_total": 9.7,
           "z": 2.6391
         }
       ],
@@ -302,17 +253,17 @@
       "anomaly_dimensions": [
         {
           "dim": "burst_monthly",
-          "mahal_share": 0.4592143,
+          "pct_of_total": 45.9,
           "z": -3.669
         },
         {
           "dim": "n_distinct_banks",
-          "mahal_share": 0.1928788,
+          "pct_of_total": 19.3,
           "z": -1.877
         },
         {
           "dim": "burst_daily",
-          "mahal_share": 0.1142839,
+          "pct_of_total": 11.4,
           "z": -2.1637
         }
       ],

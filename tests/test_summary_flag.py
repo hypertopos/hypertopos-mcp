@@ -267,6 +267,10 @@ def test_get_polygon_compact_lists_dim_line_edges_by_name(open_berka_sphere):
 
     dim_full = [e["line_id"] for e in full["edges"] if not e["point_key"]]
     assert dim_full, "fixture pattern must have dim-line edges"
-    assert compact["dim_edges"] == dim_full
+    # Named as every other surface names a derived dim: its bare dim label.
+    pattern = _state["sphere"]._sphere.patterns["account_stress_pattern"]
+    label_of = dict(zip((r.line_id for r in pattern.relations), pattern.dim_labels, strict=False))
+    assert compact["dim_edges"] == [label_of[line] for line in dim_full]
+    assert not any(name.startswith("_d_") for name in compact["dim_edges"])
     assert all(e["point_key"] for e in compact.get("edges", []))
     assert "dim_edges" not in full

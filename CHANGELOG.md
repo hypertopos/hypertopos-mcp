@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-07
+
+### Added
+
+- Verdict tools (`find_anomalies`, `anomaly_summary`, `get_polygon`, `explain_anomaly`, `check_anomaly_batch`, `assess_anomaly_certainty`, `simulate_dimension_change`, `compare_branches`, `get_solid`, `dive_solid`) and the `find_anomalies` step of `detect_pattern` return a `calibration` object (`status`, `guarantee`, `scope`, `n_ref`) naming the calibration behind the verdict; `sphere_overview` reports it per pattern and `passive_scan` per source pattern.
+
+### Changed
+
+- `find_diverse_explanations` and `diverse_explanations`: `min_contribution_pct` is renamed `min_contribution_share` (a fraction, 0-1, default 0.10); `joint_contribution_pct` stays in percent (0-100).
+- `combine_anomaly_pvalues` / `classify_detector_consensus` / `consensus_classification`: the pattern's own detector is named `pattern_score` (was `delta_norm`, which on a calibrated pattern held `conformal_p`, not a distance). Pass `detectors=["pattern_score", …]`; the old name raises an error naming the new one.
+- `classify_detector_consensus` / `consensus_classification`: `segment_shift` no longer votes "normal". It scores the entity's segment, so a flagged entity in an ordinary segment was labelled `mixed_signal` with hidden-mule wording; now that detector abstains unless its segment is anomalous, and `mixed_signal` means detectors disagree about the entity itself.
+- `explain_anomaly` on a calibrated pattern carries `reliability_flags` (same dict as `find_anomalies`), and `assess_anomaly_certainty` reads `single_dim_driven` from it, so the "held back by a flag" and "contested" verdicts can fire on calibrated patterns.
+- `sphere_overview` sends a `dim_quality_warnings` advice text that differs between warnings of one type once, in `advice_texts`, referenced by `advice_ref` on each warning, instead of repeating it on every warning.
+- `find_anomalies(include_emerging=True)` entries carry the forecast's caveats when they apply: `forecast_dims` / `forecast_theta_norm` and `stale_warning`.
+- `aggregate` explains what `distinct=True` counts (the grouped line's entities with at least one event, per property value) and points to `get_line_profile` for a plain count of a line's entities per property; `metric="count_distinct:<group_by_line>"` now names those two options in its error instead of calling the question meaningless.
+- Every tool that reports a verdict now names its calibration contract (`calibration`): `aggregate_anomalies`, `attract_boundary`, `compare_entities`, `find_similar_entities`, `find_clusters`, `detect_segment_shift`, `get_event_polygons`, `investigate_entity`, `trace_root_cause`, `combine_anomaly_pvalues`, `classify_detector_consensus`, `consensus_classification`, `diverse_explanations` (and `find_diverse_explanations` with `validate=true`), `theta_sensitivity`, `theta_sensitivity_report`, `find_chains_for_entity`, and `contagion_score` / `contagion_score_batch` (for the anchor pattern whose flags they count); `cross_pattern_profile`, `composite_risk` and `composite_risk_batch` return it keyed by pattern, once per pattern whose verdict they report.
+- `theta_sensitivity` and `theta_sensitivity_report` serve patterns flagged by θ only: on a calibrated pattern they return an error pointing to `anomaly_percentile` (the alarm budget) and `assess_anomaly_certainty`, instead of a θ-based anomaly count, rate and `recalibration_safety` that competed with the stored verdict.
+- `find_diverse_explanations` and `diverse_explanations` no longer return `theta_norm` on a calibrated pattern, where θ decides nothing.
+- `investigate_entity` reports one severity scale: with `explain_anomaly` included, `root_cause.root` no longer repeats the entity's severity on the root-cause tree's own scale.
+- `passive_scan`: hits from a direct source on a calibrated pattern carry `conformal_p`, the stored p-value behind the verdict.
+- `find_clusters`, `get_centroid_map` and `contrast_populations` list in `dead_dimensions` the dimensions whose values do not vary across the population, the same ones `sphere_overview` reports as `dead_dim`, instead of dimensions near-constant in a sample of rows (which named rare-event dimensions dead); the list comes without reading delta rows.
+- `passive_scan` reports `anomaly_intensity: null` for a calibrated entity with no p-value.
+- `sphere_overview` no longer returns `calibration_stale`, `calibration_drift_pct`, `calibration_blocked` or `anomaly_rate_source`; read `calibration.status` (`ok` / `drift` / `stale`). `theta_norm`, `calibration_health` and `theta_sensitivity_summary` appear only on patterns flagged by θ.
+- `assess_anomaly_certainty` reports the stored verdict at the pattern's alarm budget, returns `stability_across_alphas: null` on patterns flagged by θ, and takes calibration staleness from `calibration.status`.
+- `get_solid` and `dive_solid` no longer report `theta_norm` on calibrated patterns; `get_polygon` reports, and builds witness and repair sets against, the θ the entity's verdict was taken against (its group θ on patterns with `group_by_property`).
+- Every tool names dimensions by their bare name (`tx_count`, not `_d_tx_count`) and gives a dimension's share of the evidence as `pct_of_total` in percent. `anomaly_dimensions` from `find_anomalies`, `get_polygon` and `get_event_polygons` are `{dim, z, pct_of_total}` on a calibrated pattern (the split of the calibrated evidence) and `{dim, delta, pct_of_total}` on a pattern flagged by θ; `anomaly_summary` `top_driving_dimensions` are `{dim, pct_of_total}`; dimensions under 5 % of the evidence are left out.
+- Results of a pattern flagged by θ carry no `conformal_p` (`find_anomalies`, `get_polygon`, `explain_anomaly`, `assess_anomaly_certainty`, `cross_pattern_profile`): its verdict is `delta_norm` against θ, not a p-value. `composite_risk` lists such a pattern with `excluded: "flagged_by_theta"` and combines only calibrated p-values.
+- The `calibration` object adds `calibrated_at` (when the reference or θ was last fitted) and, when `status` is `untested`, a `reason`. On a pattern scored per group, `explain_anomaly` and `investigate_entity` report the entity's own `scope` (`group`, `pooled` or `global`) and its reference's `n_ref`.
+- One severity scale, `normal < low < medium < high < extreme`: `trace_root_cause` nodes (no `moderate` or `critical`), `assess_anomaly_certainty` `certainty_verdict` (`high`, `medium`, `low` or `contested`) and `sphere_overview` profiling alerts.
+- `get_polygon` `witness` / `repair` dimensions read `{dim, delta}`; on a calibrated pattern `simulate_dimension_change` `top_dimensions_after` entries add `pct_of_total`.
+- `passive_scan` reports `max_delta_norm` only on sources that measure geometry; graph and points sources no longer carry a constant `0.0` that read as "geometrically normal".
+
+### Fixed
+
+- Compact `get_polygon`, `get_solid` and `dive_solid` list `dim_edges` by the pattern's dimension names instead of internal line ids.
+- `find_common_relations` names the dimensions in `common_dim_lines` and its `interpretation` by the pattern's dimension names instead of internal line ids.
+- `find_drifting_entities` leaves out an entity's last active window when it ends after the recorded end of the temporal data (only part of it holds data), as it does the opening window; `get_solid` / `dive_solid` forecasts skip that window too, and the tool description and reference explain both partial windows and how to read `num_slices`, `first_timestamp` and `last_timestamp`.
+- `sphere_overview` no longer reports a varying dimension with a tiny scale as `dead_dim`: it gets the new `below_scale_floor` warning (a calibrated score dimension still counts in the verdict; rescale the column for the `delta_norm`-based tools).
+- `assess_anomaly_certainty` no longer names cross-pattern disagreement as what drove the verdict: it only withholds the score bonus, so the rationale lists it after `Note:`.
+- `assess_anomaly_certainty` no longer counts a swept alpha that no entity can reach against the verdict: an alpha below the reference's resolution floor `2/(n_ref+1)` that the entity's `conformal_p` does not reach is `null` in `stability_across_alphas`, left out of `certainty_verdict` and `certainty_score`, and named in `rationale`. A flagged entity on a small reference is no longer called `contested` or `low` for alphas it could never meet.
+- `detect_pattern` ranks a dimension in ascending order only when a low-value word ("low", "few", "minimum", …) qualifies that dimension's own phrase; "many penalty interest charges and low balance" now ranks the penalty count from the top instead of the bottom.
+- `open_sphere(force_reload=True)` serves the current library code: the library is imported afresh instead of reloaded module by module, so a session no longer builds a navigator from the previous code while the MCP tools already run the new code.
+- Population counts, explanations and `assess_false_positive` (via `detect_pattern`) follow the stored verdict on every pattern, including patterns with a per-group θ.
+- `get_solid` and `dive_solid` return the `calibration` object; `assess_anomaly_certainty` takes its boundary band against the entity's group θ on patterns with a per-group θ.
+- On patterns with mixture components (`gmm_n_components`), `explain_anomaly`, `get_polygon`, `assess_anomaly_certainty`, `simulate_dimension_change` and `get_solid` take their θ evidence from the component each entity was flagged in; polygons report that component as `score_group`.
+- `find_drifting_entities`, `compare_time_windows` and `find_regime_changes` return `untracked_dims`, and per-dimension results skip those dimensions.
+- `get_solid` and `dive_solid` mark windows without events in `inactive_slice_indices`; their forecast no longer contradicts the calibrated verdict.
+- `anomaly_summary` and `find_anomalies` clusters are grouped by driving dimension.
+- `dead_dimensions` lists dimension names.
+- `detect_pattern` adds a boundary step only for aliases of the matched patterns, and its anomaly step reports `conformal_p` on calibrated patterns.
+
 ## [0.13.1] — 2026-12-03
 
 ### Changed

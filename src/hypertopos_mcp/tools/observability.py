@@ -14,7 +14,13 @@ from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
 from scipy.special import ndtr
 
-from hypertopos_mcp._format import hoist_repeated_text, json_default, sanitize_for_json
+from hypertopos_mcp._format import (
+    calibration_of,
+    dedupe_text,
+    hoist_repeated_text,
+    json_default,
+    sanitize_for_json,
+)
 from hypertopos_mcp.server import (
     _require_navigator,
     _state,
@@ -33,9 +39,12 @@ def sphere_overview(
 ) -> str:
     """How healthy is each pattern? Population-level summary of one or all patterns in the sphere.
 
-    detail: "summary" (instant O(1)) or "full" (+ temporal_quality, forecast, calibration).
-    Returns: per-pattern entity count, anomaly_rate, calibration_health,
-    geometry_mode, profiling_alerts.
+    detail: "summary" (fast) or "full" (+ temporal_quality, forecast trends).
+    Returns: per-pattern entity count, anomaly_rate (share of the stored is_anomaly flag;
+    null when the pattern is empty), calibration ({status: ok|drift|stale|untested, guarantee:
+    marginal|none, scope: global|group, n_ref, calibrated_at, reason if untested}),
+    geometry_mode, profiling_alerts; theta_norm and calibration_health on patterns flagged
+    by theta only.
 
     **Performance note:** detail="full" runs event-rate-divergence scans that
     cross-reference event anomalies per anchor entity.  On large spheres
@@ -53,6 +62,9 @@ def sphere_overview(
         pattern = sphere.patterns.get(pid)
         if pattern is None:
             continue
+        state = calibration_of(pid)
+        if state is not None:
+            entry["calibration"] = state
         if pattern.edge_max is not None:
             entry["continuous_mode_note"] = (
                 "This pattern uses continuous edge encoding — "
@@ -72,7 +84,7 @@ def sphere_overview(
                 if stats["p99"] > 0:
                     ratio = stats["max"] / stats["p99"]
                     if ratio > 1.5:
-                        severity = "extreme" if ratio > 3.0 else "moderate"
+                        severity = "extreme" if ratio > 3.0 else "medium"
                         alerts.append(
                             {
                                 "entity_line": pattern.entity_line_id,
@@ -98,7 +110,7 @@ def sphere_overview(
                 )
 
     if detail == "full":
-        # Heavy enrichments — forecast, calibration, temporal
+        # Heavy enrichments — forecast, temporal
         reader = _state["session"]._reader
         for entry in result:
             pid = entry["pattern_id"]
@@ -124,15 +136,9 @@ def sphere_overview(
                 # Patch anomaly_rate trend with the live value to avoid stale snapshot mismatch
                 for t in trends:
                     if t["metric"] == "anomaly_rate":
-                        t["current_value"] = round(float(entry["anomaly_rate"]), 4)
+                        rate = entry["anomaly_rate"]
+                        t["current_value"] = None if rate is None else round(float(rate), 4)
                 entry["trends"] = trends
-
-            # Calibration staleness
-            tracker = reader.read_calibration_tracker(pid)
-            if tracker is not None:
-                entry["calibration_stale"] = tracker.is_stale
-                entry["calibration_drift_pct"] = round(tracker.drift_pct, 4)
-                entry["calibration_blocked"] = tracker.is_blocked
 
             # Temporal quality
             if entry.get("pattern_type") == "anchor":
@@ -230,6 +236,11 @@ def sphere_overview(
     advice = hoist_repeated_text(warnings, "type", "advice")
     if advice:
         response["advice_by_warning_type"] = advice
+    # A type whose advice differs between patterns keeps it per warning; send
+    # each repeated text once.
+    texts = dedupe_text(warnings, "advice")
+    if texts:
+        response["advice_texts"] = texts
     return json.dumps(sanitize_for_json(response), indent=2, default=json_default)
 
 
@@ -245,7 +256,8 @@ def compare_time_windows(
     """Compare population geometry between two time windows — detects centroid shift.
 
     Windows are ISO-8601 half-open ranges [from, to).
-    Returns: centroid_shift (L2 distance) and top_changed_dimensions by |diff|.
+    Returns: centroid_shift (L2 distance) and top_changed_dimensions by |diff|, both over the
+    dims the temporal slices follow; untracked_dims lists the dims slices hold constant.
     """
     _require_navigator()
     result = _state["navigator"].π11_attract_population_compare(
@@ -300,7 +312,9 @@ def find_regime_changes(
     """Detect when population geometry shifted significantly (changepoint detection, anchor only).
 
     timestamp_from/timestamp_to: optional ISO-8601 bounds. n_regimes: max changepoints (default 3).
-    Returns: {results: [...]} changepoints with timestamp, magnitude, top_changed_dimensions.
+    Returns: {results: [...], untracked_dims} — changepoints with timestamp, magnitude,
+    top_changed_dimensions (over dims the temporal slices follow); untracked_dims lists the dims
+    slices hold constant, left out of magnitudes and top_changed_dimensions.
     """
     _require_navigator()
     result = _state["navigator"].π12_attract_regime_change(
@@ -309,7 +323,14 @@ def find_regime_changes(
         timestamp_to=timestamp_to,
         n_regimes=n_regimes,
     )
-    return json.dumps({"results": sanitize_for_json(result)}, indent=2, default=json_default)
+    return json.dumps(
+        {
+            "results": sanitize_for_json(result),
+            "untracked_dims": _state["navigator"].temporal_untracked_dims(pattern_id),
+        },
+        indent=2,
+        default=json_default,
+    )
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))

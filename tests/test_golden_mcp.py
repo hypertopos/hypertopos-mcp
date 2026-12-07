@@ -29,17 +29,23 @@ def sphere(open_berka_sphere: str) -> Iterator[str]:
     """The opened synthetic sphere; sphere_overview runs first, as agents do.
 
     Goldens pin the full response format so they guard every value, including the
-    subtrees compact mode leaves out.
+    subtrees compact mode leaves out. The calibration age check is disabled: a
+    locally cached fixture ages, and ``calibration.status`` must not turn
+    ``"stale"`` in the goldens with it.
     """
+    import hypertopos.navigation.navigator as nav_module
+
     from hypertopos_mcp.server import _state
     from hypertopos_mcp.tools.session import open_sphere
 
-    # Reopen so state left by earlier modules in the same worker cannot leak in.
-    open_sphere(open_berka_sphere, response_format="full")
-    from hypertopos_mcp.tools.observability import sphere_overview
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(nav_module, "CALIBRATION_MAX_AGE_DAYS", 10**6)
+        # Reopen so state left by earlier modules in the same worker cannot leak in.
+        open_sphere(open_berka_sphere, response_format="full")
+        from hypertopos_mcp.tools.observability import sphere_overview
 
-    sphere_overview()
-    yield open_berka_sphere
+        sphere_overview()
+        yield open_berka_sphere
     _state["response_format"] = None
 
 

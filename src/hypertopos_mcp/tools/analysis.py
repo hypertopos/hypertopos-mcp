@@ -12,18 +12,24 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from hypertopos import CalibrationNotFoundError
+from hypertopos.engine import verdict as verdict_rule
 from hypertopos.navigation.navigator import GDSNavigationError
 from mcp.types import ToolAnnotations
 
 from hypertopos_mcp._format import (
+    attach_calibration,
+    attach_calibrations,
+    calibration_of,
     dedupe_nested_errors,
     dedupe_text,
+    dim_line_names,
     drop_none_fields,
     hoist_constant_fields,
     json_default,
     labelled,
     project_descriptive,
     sanitize_for_json,
+    scope_calibration_to_entity,
     slim_polygons,
     tabulate_properties,
     truncate_long_lists,
@@ -41,7 +47,7 @@ from hypertopos_mcp.server import (
     resolve_verbose,
     timed,
 )
-from hypertopos_mcp.tools._guards import binary_geometry_note_for_pattern, dead_dim_indices
+from hypertopos_mcp.tools._guards import binary_geometry_note_for_pattern, dead_dim_names
 
 
 def _attach_properties(output: dict[str, Any], table: dict[str, Any] | None) -> None:
@@ -69,7 +75,7 @@ def compare_entities(
     """Compare two entities geometrically (intraclass=Euclidean, temporal=DTW).
 
     Returns: distance (lower = more similar) and interpretation; both entities'
-    properties in one table properties = {columns: [primary_key, ...], rows}.
+    properties in one table properties = {columns: [primary_key, ...], rows}; calibration.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -125,6 +131,7 @@ def compare_entities(
         raise ValueError(f"Unknown mode '{mode}'. Use 'intraclass' or 'temporal'.")
 
     _attach_properties(result, _pair_properties(entity_lookup, key_a, key_b))
+    attach_calibration(result, pattern_id)
     return json.dumps(result, indent=2, default=json_default)
 
 
@@ -195,9 +202,8 @@ def compare_branches(
     Use after recalibrate(pattern_id, branch=..., exclude_keys=...) to see what
     a counterfactual calibration changes before keeping or deleting the branch.
 
-    Anomaly membership follows the same rule as anomaly_summary and find_anomalies:
-    stored is_anomaly flag on calibrated patterns (score_dims set); delta_norm at
-    or above the global theta on other patterns. On a calibrated pattern
+    Anomaly membership is the stored is_anomaly flag on each side, as in
+    anomaly_summary and find_anomalies. On a calibrated pattern
     theta_from / theta_to hold the lowest flagged anomaly_score on each side,
     flipped-entity ordering uses anomaly_score, and cause is derived from
     anomaly_score vs the threshold. On a per-group calibrated pattern
@@ -212,7 +218,8 @@ def compare_branches(
     relative delta_norm change otherwise), keys on one side only,
     calibration_drift between the two fits, and the branch's recipe log
     (compact format: recipe lists longer than 10, such as exclude_keys, are cut
-    to their first 10; `omitted.recipe` gives each full length).
+    to their first 10; `omitted.recipe` gives each full length), and calibration
+    (of the session's open sphere).
     """
     from dataclasses import asdict
 
@@ -226,6 +233,7 @@ def compare_branches(
                 "recipe": cut,
                 "full_response": "open_sphere(<path>, response_format='full') returns full lists",
             }
+    attach_calibration(out, pattern_id)
     return json.dumps(sanitize_for_json(out), indent=2, default=json_default)
 
 
@@ -300,6 +308,11 @@ def theta_sensitivity(
     (`from`, `to`, `length`), `cliffs[]` (`from`, `to`, `ratio`), and
     convenience counters `n_cliffs` + `stable_band_length`.
 
+    Theta patterns only: a calibrated pattern (score_dims set) flags by
+    conformal_p against the alarm budget, so the call returns an error that
+    points to `anomaly_percentile` and `assess_anomaly_certainty`. Also
+    calibration.
+
     Raises ValueError when the calibration epoch lacks the
     `theta_sensitivity` field — pre-T2 spheres need a rebuild before
     the diagnostic is available. CalibrationNotFoundError bubbles up
@@ -308,9 +321,38 @@ def theta_sensitivity(
     from dataclasses import asdict
 
     _require_navigator()
+    refusal = _refuse_theta_sweep("theta_sensitivity", pattern_id)
+    if refusal is not None:
+        return refusal
     nav = _state["navigator"]
     report = nav.theta_sensitivity(pattern_id, version=version)
-    return json.dumps(sanitize_for_json(asdict(report)), indent=2, default=json_default)
+    out = asdict(report)
+    attach_calibration(out, pattern_id)
+    return json.dumps(sanitize_for_json(out), indent=2, default=json_default)
+
+
+def _is_calibrated(pattern_id: str) -> bool:
+    """Whether ``pattern_id`` flags by its calibrated score (score_dims set), not by theta."""
+    pattern = _state["sphere"]._sphere.patterns.get(pattern_id)
+    return bool(pattern is not None and pattern.score_dims)
+
+
+def _refuse_theta_sweep(tool: str, pattern_id: str) -> str | None:
+    """Error envelope for a theta sweep on a calibrated pattern, else None."""
+    if not _is_calibrated(pattern_id):
+        return None
+    return json.dumps(
+        {
+            "error": (
+                f"{tool}: pattern {pattern_id!r} is calibrated - it flags by conformal_p "
+                "against the alarm budget, not by delta_norm against theta, so a theta "
+                "sweep says nothing about what it flags. To change how many entities it "
+                "flags, set anomaly_percentile (the alarm budget) and recalibrate; to "
+                "judge one entity's verdict, call assess_anomaly_certainty."
+            ),
+            "pattern_id": pattern_id,
+        }
+    )
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -782,9 +824,9 @@ def find_similar_entities(
 
     filter_expr: Lance SQL predicate (e.g. "is_anomaly = true", "score_rank_pct > 95").
     missing_edge_to: keep only similar entities with NO edge to this line.
-    dim_mask: compute distance only on named dimensions (e.g. ["_d_amount_out_std", "_d_sum_in"]).
+    dim_mask: compute distance only on named dimensions (e.g. ["amount_out_std", "sum_in"]).
     metric: "L2" (Euclidean, default) or "cosine" (shape similarity ignoring magnitude).
-    Returns: reference entity metadata + similar entities with distance. Hard cap 50.
+    Returns: reference entity metadata + similar entities with distance, calibration. Hard cap 50.
     """  # noqa: E501
     _require_navigator()
     if missing_edge_to:
@@ -887,6 +929,7 @@ def find_similar_entities(
             "Many entities share an identical delta vector — this pattern may lack sufficient "
             "structural diversity for ANN search to be meaningful."
         )
+    attach_calibration(result, pattern_id)
     return json.dumps(result, indent=2)
 
 
@@ -993,9 +1036,10 @@ def find_common_relations(key_a: str, key_b: str, pattern_id: str) -> str:
     """Find shared alive edges between two entities in a pattern.
 
     Returns: common_relations (shared entity edges: line_id + point_key + that
-    entity's properties), common_dim_lines (shared continuous-mode dim lines, which
-    carry no entity key), common_count (both together), edge counts, interpretation,
-    and both entities' properties in one table properties = {columns, rows}.
+    entity's properties), common_dim_lines (dimensions shared in continuous mode,
+    by dimension name; they carry no entity key), common_count (both together),
+    edge counts, interpretation, and both entities' properties in one table
+    properties = {columns, rows}.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -1025,7 +1069,11 @@ def find_common_relations(key_a: str, key_b: str, pattern_id: str) -> str:
                 entry[k] = v
         enriched_common.append(entry)
 
-    continuous_lines = {line_id for line_id, point_key in common if point_key == ""}
+    # Dim lines carry no entity key; name each by its dimension, as dim_labels do.
+    names = dim_line_names(sphere.patterns[pattern_id])
+    continuous_lines = {
+        names.get(line_id, line_id) for line_id, point_key in common if point_key == ""
+    }
     if len(common) == 0:
         interpretation = "no shared relations"
     elif len(continuous_lines) == len(common):
@@ -1147,6 +1195,8 @@ def contagion_score(
         pattern_id,
         timestamp_cutoff=timestamp_cutoff,
     )
+    # Counterparties are judged by the anchor pattern's stored flag.
+    attach_calibration(result, nav._resolve_anchor_pattern_for_scoring(pattern_id) or pattern_id)
     return json.dumps(result, indent=2, default=json_default)
 
 
@@ -1172,6 +1222,7 @@ def contagion_score_batch(
         timestamp_cutoff=timestamp_cutoff,
     )
     slim_polygons(result.get("results") or [], pattern_id)
+    attach_calibration(result, nav._resolve_anchor_pattern_for_scoring(pattern_id) or pattern_id)
     return json.dumps(result, indent=2, default=json_default)
 
 
@@ -1401,6 +1452,7 @@ def find_chains_for_entity(
         pattern_id,
         top_n=top_n,
     )
+    attach_calibration(result, pattern_id)
     return json.dumps(result, indent=2, default=json_default)
 
 
@@ -1999,7 +2051,9 @@ def investigate_entity(
     via `steps_status[step].ok = False`.
 
     Entity-side analog of `investigate_chain` (0.6.7). Returns a structured
-    dict per step plus `steps_status` and `elapsed_ms`.
+    dict per step plus `steps_status`, `elapsed_ms` and `calibration`. With
+    explain_anomaly included, root_cause.root carries no severity:
+    explain_anomaly.severity is the entity's verdict.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -2031,6 +2085,14 @@ def investigate_entity(
         if explain.get("reliability_flags") == result.get("reliability_flags"):
             explain.pop("reliability_flags", None)
         _drop_zero_share_dims(explain)
+        # explain_anomaly.severity already states the entity's verdict; the
+        # root-cause root node would only repeat it.
+        root = (result.get("root_cause") or {}).get("root")
+        if isinstance(root, dict):
+            root.pop("severity", None)
+    attach_calibration(result, pattern_id)
+    if isinstance(explain, dict):
+        scope_calibration_to_entity(result, pattern_id, explain.get("score_group"))
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -2120,7 +2182,7 @@ def simulate_dimension_change(
     return an error); they are rescored on the mahal axis against the stored
     reference, other axes keep their stored ranks (held_axes). The response is
     then anomaly_score/conformal_p before/after, is_anomaly before/after/change,
-    held_axes, top_dimensions_after ({dim, z, bits}, as explain_anomaly) and
+    held_axes, top_dimensions_after (as explain_anomaly) and
     dimensions_overridden ({dim, old_value, new_value, old_z, new_z}); no
     shape-space delta_norm fields.
 
@@ -2135,10 +2197,10 @@ def simulate_dimension_change(
     Returns: primary_key, pattern_id, set_dimension (echo), delta_norm_before,
     delta_norm_after, delta_norm_pct_change (may be null when before is 0),
     is_anomaly_before, is_anomaly_after, is_anomaly_change, top_witness_dims_after
-    (list of {dim_label, dim_index, contribution_pct, delta}), dimensions_overridden
+    (list of {dim, delta, pct_of_total}), dimensions_overridden
     (list of {dim_label, dim_index, old_value, new_value, old_delta, new_delta}).
     On a calibrated pattern: also anomaly_score_before, anomaly_score_after,
-    conformal_p_before, conformal_p_after, held_axes.
+    conformal_p_before, conformal_p_after, held_axes. Also calibration.
     Invalid input returned as {"error": ..., "primary_key": ...} JSON.
     """
     _require_navigator()
@@ -2153,6 +2215,7 @@ def simulate_dimension_change(
         )
     except (GDSNavigationError, ValueError) as exc:
         return json.dumps({"error": str(exc), "primary_key": primary_key})
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -2310,7 +2373,7 @@ def contrast_populations(
         "group_a_spec": group_a,
         **({"group_b_spec": group_b} if group_b is not None else {}),
         "dimensions": result,
-        "dead_dimensions": dead_dim_indices(pattern_id),
+        "dead_dimensions": dead_dim_names(pattern_id),
     }
     return json.dumps(resp, indent=2)
 
@@ -2613,7 +2676,7 @@ def get_centroid_map(
         else:
             result["inter_centroid_distances"] = dists_sorted
 
-    result["dead_dimensions"] = dead_dim_indices(pattern_id)
+    result["dead_dimensions"] = dead_dim_names(pattern_id)
 
     return json.dumps(result, indent=2)
 
@@ -2682,7 +2745,9 @@ def find_drifting_entities(
     sample_size: recommended for >100K entities to bound latency. Hard cap 50.
     select: "top_norm" (default, rank by score) or "diverse" (submodular facility location — K most diverse representatives with representativeness counts).
     Windows without events are left out of the trajectory (num_inactive_slices counts them); entities with <2 active windows are not drift candidates — absent is not stable.
-    Returns: per-entity displacement, path_length, ratio, dimension_diffs, tac, reputation, gradient_alignment (radially-inward component of the drift vector in [-1, 1]), drift_direction ("normalizing" | "deteriorating" | "neutral" per ±0.3 cutoff), and three M3 additive scalars — intrinsic_displacement, extrinsic_displacement, intrinsic_fraction (null when storage lacks multi-epoch retention, <2 retained epochs, schema mismatch, or <2 slices for the entity).
+    Drift runs between the mean of the first and the last third of an entity's active windows, over the dims the temporal slices follow; top-level untracked_dims lists dims the slices hold constant (left out of every metric).
+    Partial windows are left out while >=2 active windows remain: the opening window when silent windows precede it (the entity appeared inside it), and the last window when it ends after the recorded data end (only part of it has data). num_slices, first_timestamp and last_timestamp count only the windows used; drift_forecast also skips that last window.
+    Returns: per-entity displacement, path_length, ratio, dimension_diffs, tac, gradient_alignment (radially-inward component of the drift vector in [-1, 1]), drift_direction ("normalizing": alignment > +0.3 and ending closer to the centre; "deteriorating": < -0.3, or aimed inward but passing the centre and ending further out; else "neutral"), saturated_dims (dims whose endpoint sits at the slice scale ceiling — the change there is a lower bound), reputation and anomaly_tenure (uncalibrated patterns only), and three additive scalars — intrinsic_displacement, extrinsic_displacement, intrinsic_fraction (null when storage lacks multi-epoch retention, <2 retained epochs, schema mismatch, or <2 slices for the entity).
     """  # noqa: E501
     _require_navigator()
     capped_warning: str | None = None
@@ -2730,6 +2795,7 @@ def find_drifting_entities(
         **({"filters": filters} if filters is not None else {}),
         **({"forecast_horizon": forecast_horizon} if forecast_horizon is not None else {}),
         "ranked_by": rank_by_dimension or "displacement",
+        "untracked_dims": navigator.temporal_untracked_dims(pattern_id),
         "count": len(results),
         "results": results,
     }
@@ -2762,7 +2828,7 @@ def find_clusters(
     n_clusters: number of clusters (default 5). Set 0 for automatic k detection (slower).
     sample_size: recommended for >100K entities. Hard bound: n_clusters x top_n <= 100 members.
     summary: None (default) follows the session response_format — compact keeps only text columns in the member properties table (dropped names in `omitted`), full keeps all; False forces full. True drops the per-cluster centroid_delta and the member properties table to keep the response compact for wide patterns (>20 dims). Retains cluster_id, size, anomaly_rate, delta_norm_mean/std, representative_key, and member keys. Call get_polygon on a representative_key for full geometric detail.
-    Returns: clusters sorted by size desc, each with centroid_delta ({dim: value}), anomaly_rate, members (keys; the representative is the first); member properties in one top-level table properties = {columns: [key, ...], rows}.
+    Returns: clusters sorted by size desc, each with centroid_delta ({dim: value}), anomaly_rate, members (keys; the representative is the first); member properties in one top-level table properties = {columns: [key, ...], rows}; calibration.
     """  # noqa: E501
     _require_navigator()
     navigator = _state["navigator"]
@@ -2888,7 +2954,8 @@ def find_clusters(
     if _bgn:
         _response["binary_geometry_note"] = _bgn
 
-    _response["dead_dimensions"] = dead_dim_indices(pattern_id)
+    _response["dead_dimensions"] = dead_dim_names(pattern_id)
+    attach_calibration(_response, pattern_id)
 
     return json.dumps(_response, indent=2, default=json_default)
 
@@ -2952,12 +3019,20 @@ def cross_pattern_profile(
 ) -> str:
     """Is primary_key anomalous in every pattern it appears in? Multi-source risk profile across patterns.
 
-    Returns: source_count, risk_score, connected_risk, and per-pattern signal details.
+    Returns: source_count, risk_score, connected_risk, per-pattern signals, calibration{pattern}.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
     profile = nav.cross_pattern_profile(primary_key, line_id=line_id)
+    _attach_per_pattern_calibration(profile, profile.get("signals"))
     return json.dumps(profile, indent=2, default=json_default)
+
+
+def _attach_per_pattern_calibration(result: dict[str, Any], per_pattern: Any) -> None:
+    """Name the calibration of every pattern in ``per_pattern`` that reports a verdict."""
+    if isinstance(per_pattern, dict):
+        verdicts = [pid for pid, sig in per_pattern.items() if "is_anomaly" in (sig or {})]
+        attach_calibrations(result, verdicts)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -2984,7 +3059,8 @@ def passive_scan(
     scoring: "count" or "weighted". threshold: min score (default 2).
     include_borderline: auto-discover registers borderline sources.
     borderline_rank_threshold: rank pct for borderline (default 80).
-    Returns: per-source breakdown with anomaly_intensity.
+    Returns: per-source breakdown with anomaly_intensity (null without conformal_p),
+    calibration ({pattern_id: ...}).
     """  # noqa: E501
     if scoring not in ("count", "weighted"):
         return json.dumps(
@@ -3084,10 +3160,19 @@ def passive_scan(
             "weighted_score": h.weighted_score,
             "sources": {
                 k: {
+                    # A calibrated source's verdict evidence is its stored p-value.
+                    **({} if v.conformal_p is None else {"conformal_p": v.conformal_p}),
                     "anomalous_count": v.anomalous_count,
                     "related_count": v.related_count,
-                    "max_delta_norm": round(v.max_delta_norm, 4),
-                    "anomaly_intensity": round(v.anomaly_intensity, 4),
+                    # Graph and rule sources measure no geometry: no delta_norm to report.
+                    **(
+                        {}
+                        if v.max_delta_norm is None
+                        else {"max_delta_norm": round(v.max_delta_norm, 4)}
+                    ),
+                    "anomaly_intensity": None
+                    if v.anomaly_intensity is None
+                    else round(v.anomaly_intensity, 4),
                 }
                 for k, v in h.sources.items()
             },
@@ -3109,6 +3194,16 @@ def passive_scan(
     interpretations = dedupe_text(hits_payload, "interpretation")
     if interpretations:
         resp["interpretations"] = interpretations
+    source_patterns = dict.fromkeys(
+        s.geometry_pattern_id or s.pattern_id for s in scanner._sources if s.key_type != "points"
+    )
+    calibration = {
+        pid: state
+        for pid in source_patterns
+        if pid in sphere.patterns and (state := calibration_of(pid)) is not None
+    }
+    if calibration:
+        resp["calibration"] = calibration
     return json.dumps(resp, indent=2, default=json_default)
 
 
@@ -3123,11 +3218,13 @@ def composite_risk(
     HMP is robust to positive dependence between patterns (multiple patterns
     firing on the same entity), which Fisher's method incorrectly assumed independent.
 
-    Returns: combined_p (low = multi-pattern anomaly), n_patterns, per_pattern{}.
+    Returns: combined_p (low = multi-pattern anomaly), n_patterns, per_pattern{},
+    calibration keyed by pattern. Theta patterns: excluded="flagged_by_theta".
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
     result = nav.composite_risk(primary_key, line_id)
+    _attach_per_pattern_calibration(result, result.get("per_pattern"))
     return json.dumps(sanitize_for_json(result), indent=2)
 
 
@@ -3139,11 +3236,15 @@ def composite_risk_batch(
 ) -> str:
     """Batch composite risk (harmonic-mean p-value) for multiple entities. Hard cap 200 keys.
 
-    Returns: per-key combined_p and summary counts.
+    Returns: per-key combined_p and summary counts; calibration (once, keyed by pattern).
     """
     _require_navigator()
     nav = _state["navigator"]
     result = nav.composite_risk_batch(primary_keys, line_id)
+    merged: dict[str, Any] = {}
+    for row in result.get("results", []):
+        merged.update(row.get("per_pattern") or {})
+    _attach_per_pattern_calibration(result, merged)
     return json.dumps(sanitize_for_json(result), indent=2)
 
 
@@ -3164,7 +3265,8 @@ def combine_anomaly_pvalues(
 
     Available detectors:
 
-    * ``delta_norm`` — the pattern's own anomaly p-value (``conformal_p``) (always available)
+    * ``pattern_score`` — ``conformal_p`` (calibrated) or the in-sample tail rank of
+      ``delta_norm`` (theta); always available
     * ``neighbor_contamination`` — graph-neighbour anomaly density
     * ``segment_shift`` — categorical-segment anomaly rate shift (Fisher exact)
     * ``trajectory_continuous`` — DTW distance vs population-median trajectory;
@@ -3192,7 +3294,7 @@ def combine_anomaly_pvalues(
     Returns:
         ``{results: [{primary_key, hmp, p_per_detector, rank}]}`` ascending by
         ``hmp``. ``p_per_detector`` only contains detectors that produced a
-        valid p-value for the entity.
+        valid p-value for the entity. Also ``calibration`` of the pattern.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -3208,7 +3310,8 @@ def combine_anomaly_pvalues(
         result = nav.combine_anomaly_pvalues(pattern_id, **kwargs)
     except GDSNavigationError as exc:
         return json.dumps({"error": str(exc)}, indent=2)
-    return json.dumps({"results": sanitize_for_json(result)}, indent=2)
+    out = attach_calibration({"results": sanitize_for_json(result)}, pattern_id)
+    return json.dumps(out, indent=2)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -3230,9 +3333,12 @@ def classify_detector_consensus(
     globally but normal in segment") reveals something the combined HMP score
     hides.
 
-    Each detector's per-entity p-value is thresholded at ``anomaly_threshold``
-    (default 0.05) — ``p < threshold`` flags "anomalous", ``p >= threshold``
-    flags "normal". Per-entity classification:
+    Each detector's per-entity p-value votes "anomalous" below ``anomaly_threshold``
+    (default 0.01), "normal" above ``normal_threshold`` (default 0.5), and abstains
+    in between. The pattern's own detector (``pattern_score``) votes "anomalous"
+    exactly when the entity is flagged. ``segment_shift`` scores the entity's
+    segment, so it can support an anomaly but never votes "normal" (it abstains).
+    Per-entity classification:
 
     * ``mixed_signal`` — at least one detector flags anomaly AND at least one
       flags normal. **Most actionable**: this is the hidden-mule /
@@ -3265,7 +3371,7 @@ def classify_detector_consensus(
         ``{results: [...]}``, ranked, of ``{primary_key, classification, anomalous_detectors,
         normal_detectors, n_detectors_fired, hmp, p_per_detector, rank}``.
         ``rank`` is position in the returned list (priority + HMP combined),
-        not raw HMP rank.
+        not raw HMP rank. Also ``calibration`` of the pattern.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -3281,7 +3387,8 @@ def classify_detector_consensus(
         result = nav.classify_detector_consensus(pattern_id, **kwargs)
     except GDSNavigationError as exc:
         return json.dumps({"error": str(exc)}, indent=2)
-    return json.dumps({"results": sanitize_for_json(result)}, indent=2)
+    out = attach_calibration({"results": sanitize_for_json(result)}, pattern_id)
+    return json.dumps(out, indent=2)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -3293,7 +3400,8 @@ def check_anomaly_batch(
 ) -> str:
     """Check anomaly status for multiple entities in one call (stateless read). Hard cap 500 keys.
 
-    Returns: is_anomaly and score_rank_pct per key, anomalous_count, recall_if_all_bad.
+    Returns: is_anomaly (the stored flag) and score_rank_pct per key, anomalous_count,
+    recall_if_all_bad, calibration.
     """
     _require_navigator()
     if len(primary_keys) > 500:
@@ -3333,18 +3441,16 @@ def check_anomaly_batch(
     missing = [k for k in primary_keys if k not in found_keys]
     anomalous_count = sum(1 for r in results if r["is_anomaly"])
 
-    return json.dumps(
-        {
-            "pattern_id": pattern_id,
-            "total_requested": len(primary_keys),
-            "total_found": len(results),
-            "anomalous_count": anomalous_count,
-            "recall_if_all_bad": round(anomalous_count / max(len(primary_keys), 1), 4),
-            "missing_keys": missing[:20] if missing else [],
-            "results": results,
-        },
-        indent=2,
-    )
+    out = {
+        "pattern_id": pattern_id,
+        "total_requested": len(primary_keys),
+        "total_found": len(results),
+        "anomalous_count": anomalous_count,
+        "recall_if_all_bad": round(anomalous_count / max(len(primary_keys), 1), 4),
+        "missing_keys": missing[:20] if missing else [],
+        "results": results,
+    }
+    return json.dumps(attach_calibration(out, pattern_id), indent=2)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -3353,15 +3459,18 @@ def explain_anomaly(
     primary_key: str,
     pattern_id: str,
 ) -> str:
-    """Why is primary_key flagged in pattern_id? Full structured explanation of the anomaly.
+    """Why is primary_key flagged in pattern_id? Structured explanation.
 
-    Calibrated patterns (non-empty score_dims): severity (normal|low|medium|high|extreme from conformal_p against the alarm budget alpha = 1 - anomaly_percentile/100; normal above alpha), conformal_p, anomaly_score, delta_norm (shape-space, reference only); when not normal also bits (= -log2 conformal_p), axes ({axis: {rank, bits}}, bits sum to bits) and top_dimensions (`{dim, z, bits, pct_of_total}`, z = rank-Gaussian coordinate, bits sum to axes.mahal.bits; zero-share dims omitted); plus temporal_slices and reputation.
-    Other patterns: severity, witness set, repair set, top dimensions (`{dim, kind, delta, pct_of_total}`, `pct_of_total` = the dim's share of `delta_norm²`, the metric behind `is_anomaly`; dims with a zero share omitted), p-value, temporal context, reputation, composite risk.
+    Every pattern: severity is normal iff the stored is_anomaly is false; also calibration (the entity's own scope, n_ref).
+    Calibrated patterns (non-empty score_dims): severity (low|medium|high|extreme by conformal_p against the alarm budget alpha = 1 - anomaly_percentile/100), conformal_p, anomaly_score, delta_norm (shape-space, reference only); when not normal also bits (= -log2 conformal_p), axes ({axis: {rank, bits}}, bits sum to bits) and top_dimensions (`{dim, z, bits, pct_of_total}`, z = rank-Gaussian coordinate, bits sum to axes.mahal.bits; zero-share dims omitted); reliability_flags, temporal_slices, reputation.
+    Other patterns: severity, witness set, repair set, top dimensions (`{dim, kind, delta, pct_of_total}`: percent of `delta_norm²`, the metric behind `is_anomaly`; zero-share dims omitted), temporal context, reputation, composite risk; no conformal_p.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
     result = nav.explain_anomaly(primary_key, pattern_id)
     _drop_zero_share_dims(result)
+    attach_calibration(result, pattern_id)
+    scope_calibration_to_entity(result, pattern_id, result.get("score_group"))
     return json.dumps(result, indent=2, default=json_default)
 
 
@@ -3371,7 +3480,7 @@ def find_diverse_explanations(
     primary_key: str,
     pattern_id: str,
     n_hypotheses: int = 3,
-    min_contribution_pct: float = 0.10,
+    min_contribution_share: float = 0.10,
     validate: bool = False,
 ) -> str:
     """K diverse hypotheses for why an entity is anomalous.
@@ -3380,7 +3489,7 @@ def find_diverse_explanations(
     hypothesis. A dim's contribution is its share of `delta_norm²` (the
     metric behind `is_anomaly`, same as `explain_anomaly.top_dimensions`).
     The greedy adds dims to a hypothesis until joint contribution meets
-    `min_contribution_pct`, then moves to the next.
+    `min_contribution_share`, then moves to the next.
     When remaining mass can't meet the floor, fewer hypotheses are
     emitted with `degraded_reason="insufficient_diverse_mass"` — the
     correct semantic for single-dim-driven entities (no alternative
@@ -3392,28 +3501,30 @@ def find_diverse_explanations(
     "what else is going on" beyond the dominant dim. `validate=True`
     opt-in: each hypothesis is confirmed by overriding its dims to their
     population mean via `simulate_dimension_change` and checking whether
-    `delta_norm` drops below `theta_norm`.
+    the stored verdict clears (`simulate_dimension_change`'s `is_anomaly_after`).
 
     Args:
         primary_key: entity id to explain.
         pattern_id: pattern the entity belongs to.
         n_hypotheses: requested K diverse hypotheses. Default 3.
-        min_contribution_pct: per-hypothesis joint share floor
-            (0.0-1.0). Hypotheses below this floor are dropped, which
-            drives the graceful degradation. Default 0.10.
+        min_contribution_share: per-hypothesis joint share floor as a
+            fraction (0.0-1.0; 0.10 = 10%, while `joint_contribution_pct`
+            reports percent 0-100). Hypotheses below this floor are dropped,
+            which drives the graceful degradation. Default 0.10.
         validate: when True, each hypothesis is validated by
             `simulate_dimension_change` (override dims to mu; on a calibrated
             pattern each score dimension is set to its reference median instead,
             and the validation block adds conformal_p_after_override). Default False.
 
-    Returns: `{primary_key, pattern_id, delta_norm, theta_norm,
-    n_hypotheses_requested, n_hypotheses_returned, hypotheses (list of
+    Returns: `{primary_key, pattern_id, delta_norm, theta_norm (theta patterns
+    only), n_hypotheses_requested, n_hypotheses_returned, hypotheses (list of
     {hypothesis_id, dim_labels, joint_contribution_pct, narrative,
     validation?}), diversity_score (float or null), degraded_reason
     (str or null)}`. `diversity_score` is the mean pairwise
     `(1 - Jaccard)` over hypothesis dim sets; null when fewer than two
     hypotheses are returned (no pair to compare). Invalid input returned
-    as `{"error": ..., "primary_key": ...}` JSON.
+    as `{"error": ..., "primary_key": ...}` JSON. With `validate=True` also
+    calibration.
     """
     _require_navigator()
     nav = _state["navigator"]
@@ -3422,11 +3533,15 @@ def find_diverse_explanations(
             primary_key,
             pattern_id=pattern_id,
             n_hypotheses=n_hypotheses,
-            min_contribution_pct=min_contribution_pct,
+            min_contribution_share=min_contribution_share,
             validate=validate,
         )
     except (GDSNavigationError, ValueError) as exc:
         return json.dumps({"error": str(exc), "primary_key": primary_key})
+    if _is_calibrated(pattern_id):
+        result.pop("theta_norm", None)
+    if validate:
+        attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -3439,9 +3554,10 @@ def assess_anomaly_certainty(
 ) -> str:
     """How sure can I be that primary_key is (or is not) anomalous in pattern_id? One certainty verdict before opening a case.
 
-    Composes explain_anomaly, get_entity_geometry_meta (boundary band), the stored conformal_p checked against each of perturbation_alphas (default [0.005, 0.01, 0.05]; a direct lookup, no sampling), sphere_overview (calibration staleness) and cross_pattern_profile. certainty_verdict is certainty about the classification, not about anomaly status: a confidently normal entity also gets "high".
-    Anomalous: stable at every alpha, not single_dim_driven, not near_data_boundary, not calibration_stale -> "high"; stable at no alpha, or single-dim-driven and near the boundary -> "contested"; stable at every alpha but held back by a flag -> "moderate"; stable at one of several -> "low"; otherwise "moderate". Normal: not near the boundary and not stale -> "high"; near the boundary -> "low"; else "moderate". The boundary band and the full rule: tools.md.
-    Returns: is_anomalous, certainty_verdict, certainty_score (0-1), conformal_p, signed_confidence, stability_across_alphas, reliability_flags, cross_pattern_consistency, rationale, recommended_next_steps, steps_status ({ok, error} per step).
+    Composes explain_anomaly, get_entity_geometry_meta (boundary band), a stability sweep over perturbation_alphas (default [0.005, 0.01, 0.05]; a direct lookup, no sampling), the pattern's calibration contract (calibration_stale = status not "ok") and cross_pattern_profile. certainty_verdict is certainty about the classification, not about anomaly status: a confidently normal entity also gets "high".
+    Sweep (calibrated patterns): the stored is_anomaly at the budget alpha, conformal_p <= alpha elsewhere; an alpha below 2/(n_ref+1) it misses is null and dropped; the whole sweep is null on a theta pattern, whose verdict leaves stability out.
+    Anomalous: stable at every alpha, not single_dim_driven, not near_data_boundary, not calibration_stale -> "high"; stable at no alpha, or single-dim-driven and near the boundary -> "contested"; stable at every alpha but held back by a flag -> "medium"; stable at one of several -> "low"; otherwise "medium". Normal: not near the boundary and not stale -> "high"; near the boundary -> "low"; else "medium". The boundary band and the full rule: tools.md.
+    Returns: is_anomalous, certainty_verdict, certainty_score (0-1), conformal_p, signed_confidence, stability_across_alphas, reliability_flags, cross_pattern_consistency, rationale, recommended_next_steps, steps_status ({ok, error} per step), calibration.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
@@ -3506,61 +3622,74 @@ def assess_anomaly_certainty(
     # Step 3: near_data_boundary — conformal_p near the alarm budget on a
     # calibrated pattern (theta is not its boundary), theta_norm band otherwise
     near_data_boundary = False
+    calibrated = False
+    budget = 0.0
     try:
         sphere = _state["sphere"]._sphere
         pattern = sphere.patterns[pattern_id]
-        if getattr(pattern, "score_dims", None):
-            alpha = 1.0 - float(pattern.anomaly_percentile) / 100.0
+        calibrated = bool(getattr(pattern, "score_dims", None))
+        if calibrated:
+            budget = verdict_rule.budget_alpha(pattern.anomaly_percentile)
             if conformal_p is not None:
-                near_data_boundary = bool(0.5 * alpha <= conformal_p <= 2.0 * alpha)
+                near_data_boundary = bool(0.5 * budget <= conformal_p <= 2.0 * budget)
         else:
-            theta_norm = float(np.linalg.norm(pattern.theta))
+            # The θ the stored verdict was taken against (the row's group θ).
+            theta_norm = nav._row_theta_norm(pattern, primary_key)
             if theta_norm > 0.0:
                 near_data_boundary = bool(0.8 * theta_norm <= delta_norm <= 1.2 * theta_norm)
         steps_status["boundary_band"] = {"ok": True}
     except (KeyError, AttributeError, ValueError) as exc:
         steps_status["boundary_band"] = {"ok": False, "error": str(exc)}
 
-    # Step 4: stability across alphas — threshold the focal entity's stored
-    # conformal p-value against each alpha. ``conformal_p`` (read in Step 2 from
-    # explain_anomaly) is the fraction of the population at least as extreme as
-    # the focal entity — the calibrated, full-population empirical p-value that
-    # the entity-axis FDR thresholds. The entity is "stable" at alpha iff
-    # conformal_p <= alpha. This is a direct primary_key lookup that always
-    # resolves the focal entity, so stability never depends on whether a random
-    # population scan happened to draw it (the prior sampled-sweep membership
-    # check returned False for any entity outside the sample → false
-    # "contested" verdicts on most large-sphere entities).
-    stability_across_alphas: dict[str, bool] = {}
-    stability_count = 0
+    # Step 4: stability across alphas — only on a calibrated pattern, where the
+    # verdict is conformal_p against the budget. At the budget itself the answer
+    # is the stored flag; at other alphas the stored (float32) conformal_p is
+    # compared in float32. A direct primary_key lookup, never a sampled scan.
+    # On a theta pattern there is no conformal decision to sweep: the sweep is
+    # null and the verdict below leaves stability out (the theta band above is
+    # its fragility signal).
+    # An alpha below the resolution floor 2 / (n_ref + 1) (the smallest p a
+    # fitted member reaches) flags nobody: unless the row's own p reaches it,
+    # it is unresolved (None) and leaves the count. The budget never is.
+    calibration = calibration_of(pattern_id)
+    n_ref = (calibration or {}).get("n_ref")
+    floor = 2.0 / (n_ref + 1) if isinstance(n_ref, int) and n_ref > 0 else 0.0
+    stability_across_alphas: dict[str, bool | None] | None = None
     n_alphas = len(perturbation_alphas)
-    if conformal_p is not None:
+    stability_count = n_alphas
+    unresolved: list[float] = []
+    if calibrated:
+        stability_across_alphas = {}
+        stability_count = 0
         for alpha in perturbation_alphas:
-            stable = bool(conformal_p <= float(alpha))
-            stability_across_alphas[str(alpha)] = stable
+            stable = verdict_rule.stable_at_alpha(
+                is_anomaly=is_anomalous,
+                conformal_p=conformal_p,
+                alpha=float(alpha),
+                budget=budget,
+            )
+            at_budget = abs(float(alpha) - budget) <= 1e-12
+            if not stable and not at_budget and float(alpha) < floor:
+                unresolved.append(float(alpha))
+                stability_across_alphas[str(alpha)] = None
+                continue
+            stability_across_alphas[str(alpha)] = bool(stable)
             if stable:
                 stability_count += 1
-        steps_status["stability_sweep"] = {"ok": True}
-    else:
-        # No stored conformal_p (pre-calibration sphere or explain_anomaly
-        # failed) — emit per-alpha False without claiming the step succeeded.
-        for alpha in perturbation_alphas:
-            stability_across_alphas[str(alpha)] = False
-        steps_status["stability_sweep"] = {
-            "ok": False,
-            "error": "conformal_p unavailable — cannot derive FDR-alpha stability",
-        }
+        n_alphas -= len(unresolved)
+        if n_alphas == 0:
+            # Nothing resolvable to sweep: stability is left out, as on a theta pattern.
+            stability_count = n_alphas = 1
+        if conformal_p is None:
+            steps_status["stability_sweep"] = {
+                "ok": False,
+                "error": "conformal_p unavailable — only the budget alpha is known",
+            }
+        else:
+            steps_status["stability_sweep"] = {"ok": True}
 
-    # Step 5: calibration staleness from sphere_overview.calibration_health
-    calibration_stale = False
-    try:
-        overview = nav.sphere_overview(pattern_id)
-        if overview:
-            health = overview[0].get("calibration_health", "good")
-            calibration_stale = bool(health in {"suspect", "poor"})
-        steps_status["calibration_health"] = {"ok": True}
-    except (GDSNavigationError, ValueError, KeyError, IndexError) as exc:
-        steps_status["calibration_health"] = {"ok": False, "error": str(exc)}
+    # Step 5: calibration staleness from the pattern's calibration contract
+    calibration_stale = calibration is not None and calibration["status"] != "ok"
 
     # Step 6: cross-pattern consistency via cross_pattern_profile
     n_other_patterns_anomalous = 0
@@ -3601,18 +3730,18 @@ def assess_anomaly_certainty(
             verdict = "high"
         elif stability_count == n_alphas:
             # Stable at every alpha; only a flag held it back from "high".
-            verdict = "moderate"
+            verdict = "medium"
         elif stability_count == 1:
             verdict = "low"
         else:
-            verdict = "moderate"
+            verdict = "medium"
     else:
         if not near_data_boundary and not calibration_stale:
             verdict = "high"
         elif near_data_boundary:
             verdict = "low"
         else:
-            verdict = "moderate"
+            verdict = "medium"
 
     # certainty_score in [0.0, 1.0] — composed from the same five signals.
     # Anomalous path: stability is the dominant signal (every alpha → +0.6),
@@ -3645,27 +3774,43 @@ def assess_anomaly_certainty(
     if single_dim_driven:
         fired.append("single dim drives the anomaly mass")
     if near_data_boundary:
-        fired.append("delta_norm sits inside [0.8·theta, 1.2·theta] boundary band")
-    if calibration_stale:
-        fired.append("calibration health is suspect/poor")
+        fired.append(
+            "conformal_p sits inside [alpha/2, 2·alpha] of the alarm budget"
+            if calibrated
+            else "delta_norm sits inside [0.8·theta, 1.2·theta] boundary band"
+        )
+    if calibration_stale and calibration is not None:
+        fired.append(f"calibration status is {calibration['status']}")
     if is_anomalous and stability_count < n_alphas:
         fired.append(
             f"FDR-sweep stability {stability_count}/{n_alphas} — conformal_p exceeds "
             "the tighter swept alphas"
         )
+    # Cross-pattern agreement only adds a bonus to the score; it never moves the
+    # verdict, so it is a note, not a reason.
+    notes: list[str] = []
     if not consistent_classification:
-        fired.append(
+        notes.append(
             "cross-pattern signals disagree on classification "
             f"({n_other_patterns_anomalous} of the other patterns flag it)"
         )
 
-    if not fired:
+    if unresolved:
+        fired.append(
+            f"alphas {sorted(unresolved)} sit below the resolution floor 2/(n_ref+1) = "
+            f"{floor:.4g} and are left out of the sweep"
+        )
+    if not fired and notes:
+        rationale = f"Verdict '{verdict}': no check holds it back."
+    elif not fired:
         rationale = (
             f"All {len(steps_status)} certainty checks agree on the "
             f"'{'anomalous' if is_anomalous else 'normal'}' classification."
         )
     else:
         rationale = f"Verdict '{verdict}' driven by: " + "; ".join(fired) + "."
+    if notes:
+        rationale += " Note: " + "; ".join(notes) + "."
 
     recommended_next_steps: list[str] = []
     if verdict == "high":
@@ -3683,7 +3828,7 @@ def assess_anomaly_certainty(
                 "Inspect the dominant dim for data-quality artefacts "
                 "(saturated counter, capped value)"
             )
-    else:  # low / moderate
+    else:  # low / medium
         if is_anomalous:
             recommended_next_steps.append(
                 "Corroborate with passive_scan or a second pattern before opening a case"
@@ -3702,7 +3847,8 @@ def assess_anomaly_certainty(
         {
             "certainty_verdict": verdict,
             "certainty_score": round(certainty_score, 4),
-            "conformal_p": conformal_p,
+            # A theta pattern's verdict is not a p-value: no conformal_p there.
+            **({"conformal_p": conformal_p} if calibrated and conformal_p is not None else {}),
             "signed_confidence": signed_confidence,
             "stability_across_alphas": stability_across_alphas,
             "reliability_flags": {
@@ -3719,6 +3865,8 @@ def assess_anomaly_certainty(
             "steps_status": steps_status,
         }
     )
+    if calibration is not None:
+        result["calibration"] = calibration
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -3732,7 +3880,7 @@ def consensus_classification(
     """Do my detectors agree on primary_key, or is it a single-detector hit / mixed-signal mule? Single-entity view of classify_detector_consensus.
 
     Scores the population (sample_size rows, default 10000, None = all; the focal entity is always scored) and routes primary_key's row. pattern_id needs >= 2 patterns on its entity line.
-    Returns: found (false, with a note, only when the entity has no geometry row), classification (mixed_signal | anomalous_consensus | single_detector_signal | normal_consensus | insufficient_data), anomalous_detectors / normal_detectors / borderline_detectors, n_detectors_fired, hmp, p_per_detector, population_rank, interpretation, recommended_next_steps.
+    Returns: found (false, with a note, only when the entity has no geometry row), classification (mixed_signal | anomalous_consensus | single_detector_signal | normal_consensus | insufficient_data), anomalous_detectors / normal_detectors / borderline_detectors, n_detectors_fired, hmp, p_per_detector, population_rank, interpretation, recommended_next_steps, calibration.
     """  # noqa: E501
     _require_navigator()
     nav = _state["navigator"]
@@ -3855,6 +4003,7 @@ def consensus_classification(
         "interpretation": interpretation,
         "recommended_next_steps": recommended_next_steps,
     }
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -3974,15 +4123,16 @@ def diverse_explanations(
     primary_key: str,
     pattern_id: str,
     k: int = 3,
-    min_contribution_pct: float = 0.10,
+    min_contribution_share: float = 0.10,
 ) -> str:
     """Agent-correctness composer — is this anomaly one robust multi-cause story or one fragile single-dim artifact.
 
     Wraps ``find_diverse_explanations`` with counterfactual validation forced ON
     and adds a synthesis the raw tool does not: a ``robustness_verdict`` that
     reads the per-hypothesis counterfactual results into a single judgment.
-    Each hypothesis is replayed by overriding its dims to the population mean and
-    checking whether ``delta_norm`` drops below ``theta_norm`` (the flag clears).
+    Each hypothesis is replayed by overriding its dims to the population mean (to
+    the reference median on a calibrated pattern) and checking whether the stored
+    verdict clears.
     Use to escape single-explanation tunnel vision: a multi-dim anomaly
     confirmed by several independent counterfactuals is robust; one that no
     counterfactual clears is fragile and likely a data-quality artifact.
@@ -3996,19 +4146,20 @@ def diverse_explanations(
 
     Optional:
       - k (int, default 3): number of diverse hypotheses requested.
-      - min_contribution_pct (float, default 0.10): per-hypothesis joint-share
-        floor in [0, 1]; hypotheses below it are dropped (drives graceful
-        degradation for single-dim-driven entities).
+      - min_contribution_share (float, default 0.10): per-hypothesis joint-share
+        floor as a fraction in [0, 1] (0.10 = 10%; joint_contribution_pct
+        reports percent 0-100); hypotheses below it are dropped (drives
+        graceful degradation for single-dim-driven entities).
 
-    Returns: JSON dict with primary_key, pattern_id, delta_norm, theta_norm,
-    k_requested, n_hypotheses_returned, n_validated (hypotheses whose
+    Returns: JSON dict with primary_key, pattern_id, delta_norm, theta_norm
+    (theta patterns only), k_requested, n_hypotheses_returned, n_validated (hypotheses whose
     counterfactual cleared the anomaly flag), robustness_verdict
     (``"multi_cause_robust"`` ≥2 independent validated mechanisms,
     ``"single_cause"`` exactly 1 validated, ``"fragile"`` 0 validated or
     degraded single-dim, ``"insufficient_signal"`` no hypotheses), hypotheses
     (each with dim_labels, joint_contribution_pct, narrative, validation),
-    diversity_score, degraded_reason, interpretation, recommended_next_steps.
-    Invalid input returned as ``{"error": ..., "primary_key": ...}``.
+    diversity_score, degraded_reason, interpretation, recommended_next_steps,
+    calibration. Invalid input returned as ``{"error": ..., "primary_key": ...}``.
     Strict-JSON sanitised (±inf/NaN → null).
     """  # noqa: E501
     _require_navigator()
@@ -4018,7 +4169,7 @@ def diverse_explanations(
             primary_key,
             pattern_id=pattern_id,
             n_hypotheses=k,
-            min_contribution_pct=min_contribution_pct,
+            min_contribution_share=min_contribution_share,
             validate=True,
         )
     except (GDSNavigationError, ValueError) as exc:
@@ -4028,7 +4179,7 @@ def diverse_explanations(
     # A hypothesis is "validated" when its counterfactual override neutralised
     # the anomaly flag. find_diverse_explanations attaches a validation block
     # carrying ``neutralizes_anomaly`` (True when overriding the hypothesis's
-    # dims to their population mean drops delta_norm below theta_norm), or a
+    # dims clears the stored verdict), or a
     # ``{"error": ...}`` block when the simulate call could not run.
     n_validated = 0
     for hyp in hypotheses:
@@ -4084,7 +4235,7 @@ def diverse_explanations(
         "primary_key": primary_key,
         "pattern_id": pattern_id,
         "delta_norm": raw.get("delta_norm"),
-        "theta_norm": raw.get("theta_norm"),
+        **({} if _is_calibrated(pattern_id) else {"theta_norm": raw.get("theta_norm")}),
         "k_requested": k,
         "n_hypotheses_returned": n_returned,
         "n_validated": n_validated,
@@ -4095,6 +4246,7 @@ def diverse_explanations(
         "interpretation": interpretation,
         "recommended_next_steps": recommended_next_steps,
     }
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -4129,12 +4281,17 @@ def theta_sensitivity_report(
     ``"caution"`` a stable band exists but cliffs exist elsewhere, ``"unsafe"``
     no stable band — every percentile step shifts theta ≥30%), n_cliffs,
     stable_band, cliffs, theta_sensitivity (per-percentile sweep),
-    interpretation, recommended_next_steps. ``ValueError`` (calibration epoch
+    interpretation, recommended_next_steps, calibration. Theta patterns only:
+    on a calibrated pattern returns an error that points to
+    ``anomaly_percentile`` and ``assess_anomaly_certainty``. ``ValueError`` (calibration epoch
     lacks the theta_sensitivity field — pre-diagnostic sphere needs a rebuild —
     or no epochs on disk) returned as ``{"error": ..., "pattern_id": ...}``.
     Strict-JSON sanitised (±inf/NaN → null).
     """
     _require_navigator()
+    refusal = _refuse_theta_sweep("theta_sensitivity_report", pattern_id)
+    if refusal is not None:
+        return refusal
     nav = _state["navigator"]
     try:
         report = nav.theta_sensitivity(pattern_id, version=version)
@@ -4192,6 +4349,7 @@ def theta_sensitivity_report(
         "interpretation": interpretation,
         "recommended_next_steps": recommended_next_steps,
     }
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 
@@ -4266,7 +4424,7 @@ def trace_root_cause(
     Composes explain_anomaly + find_counterparties + contagion_score + π7 hub check
     into one bounded tree of evidence. Counterparty selection is sorted by anomaly
     (not transaction volume). Candidate branches are scored by unified severity
-    ("normal" < "low" < "moderate" < "high" < "critical" < "extreme") and the top
+    ("normal" < "low" < "medium" < "high" < "extreme") and the top
     max_branches are kept — tree is priority-ordered, not FIFO.
 
     hub_pop_limit: skip hub branch when the pattern has more than this many entities
@@ -4275,7 +4433,7 @@ def trace_root_cause(
       Default 0.10. Set 0.0 to always attach when the entity has counterparties.
     max_total_nodes: hard cap on nodes expanded across the whole DAG. Default 50.
 
-    Returns: {root, summary, hop_count, branches_explored, truncated}.
+    Returns: {root, summary, hop_count, branches_explored, truncated, calibration}.
       - root.evidence.anomalous_cp_keys: list of anomalous counterparty primary keys
         when the contagion branch fires (up to 10 keys). Saves a follow-up call.
       - truncated=True iff at least one candidate was dropped because of max_branches
@@ -4301,6 +4459,7 @@ def trace_root_cause(
     # emits non-finite log-scale fields, but future enrichment (e.g.
     # inheriting log_score from score_motif) could, and the nested shape of
     # the DAG makes ad-hoc post-processing error-prone.
+    attach_calibration(result, pattern_id)
     return json.dumps(sanitize_for_json(result), indent=2, default=json_default)
 
 

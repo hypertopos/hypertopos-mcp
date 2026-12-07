@@ -1,36 +1,20 @@
 {
+  "calibration": {
+    "guarantee": "none",
+    "n_ref": 28534,
+    "scope": "global",
+    "status": "ok"
+  },
   "clusters": [
     {
-      "count": 4,
-      "delta": [
-        0.0,
-        0.0,
-        1.0,
-        -0.9,
-        41.9,
-        14.4
-      ],
+      "count": 5,
+      "driver_mean": 42.06,
       "examples": [
         "TX-0027039",
         "TX-0013072",
         "TX-0021864"
       ],
-      "label": "elevated: amount, balance, operations; missing: cpty_banks"
-    },
-    {
-      "count": 1,
-      "delta": [
-        0.0,
-        0.0,
-        1.0,
-        -0.9,
-        42.9,
-        -1.9
-      ],
-      "examples": [
-        "TX-0017339"
-      ],
-      "label": "elevated: amount, operations; missing: balance, cpty_banks"
+      "label": "elevated: amount"
     }
   ],
   "dim_labels": [
@@ -50,20 +34,17 @@
       "alive_edges": 3,
       "anomaly_dimensions": [
         {
-          "contribution_pct": 75.9,
           "delta": 41.4031,
-          "dim": 4,
-          "label": "amount"
+          "dim": "amount",
+          "pct_of_total": 75.9
         },
         {
-          "contribution_pct": 24.0,
           "delta": 23.2983,
-          "dim": 5,
-          "label": "balance"
+          "dim": "balance",
+          "pct_of_total": 24.0
         }
       ],
       "bregman_divergence": 287.7335,
-      "conformal_p": 3.504591e-05,
       "delta": [
         0.0,
         0.0,
@@ -115,20 +96,17 @@
       "alive_edges": 3,
       "anomaly_dimensions": [
         {
-          "contribution_pct": 93.1,
           "delta": 42.8691,
-          "dim": 4,
-          "label": "amount"
+          "dim": "amount",
+          "pct_of_total": 93.1
         },
         {
-          "contribution_pct": 6.8,
           "delta": 11.5692,
-          "dim": 5,
-          "label": "balance"
+          "dim": "balance",
+          "pct_of_total": 6.8
         }
       ],
       "bregman_divergence": 251.8381,
-      "conformal_p": 7.009182e-05,
       "delta": [
         0.0,
         0.0,
@@ -180,20 +158,17 @@
       "alive_edges": 3,
       "anomaly_dimensions": [
         {
-          "contribution_pct": 93.5,
           "delta": 42.8691,
-          "dim": 4,
-          "label": "amount"
+          "dim": "amount",
+          "pct_of_total": 93.5
         },
         {
-          "contribution_pct": 6.4,
           "delta": 11.2367,
-          "dim": 5,
-          "label": "balance"
+          "dim": "balance",
+          "pct_of_total": 6.4
         }
       ],
       "bregman_divergence": 250.8808,
-      "conformal_p": 0.0001051377,
       "delta": [
         0.0,
         0.0,
@@ -245,14 +220,12 @@
       "alive_edges": 3,
       "anomaly_dimensions": [
         {
-          "contribution_pct": 99.7,
           "delta": 42.8691,
-          "dim": 4,
-          "label": "amount"
+          "dim": "amount",
+          "pct_of_total": 99.7
         }
       ],
       "bregman_divergence": 235.4095,
-      "conformal_p": 0.0001401836,
       "delta": [
         0.0,
         0.0,
@@ -304,20 +277,17 @@
       "alive_edges": 3,
       "anomaly_dimensions": [
         {
-          "contribution_pct": 92.4,
           "delta": 40.2957,
-          "dim": 4,
-          "label": "amount"
+          "dim": "amount",
+          "pct_of_total": 92.4
         },
         {
-          "contribution_pct": 7.5,
           "delta": 11.4624,
-          "dim": 5,
-          "label": "balance"
+          "dim": "balance",
+          "pct_of_total": 7.5
         }
       ],
       "bregman_divergence": 224.2652,
-      "conformal_p": 0.0001752296,
       "delta": [
         0.0,
         0.0,

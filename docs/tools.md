@@ -26,6 +26,14 @@ All tool responses include `elapsed_ms` (float, milliseconds).
 
 **Properties table:** tools that return a list of entities (`find_anomalies`, `find_clusters`, `find_hubs`, `find_similar_entities`, `find_drifting_entities`) put entity properties in one top-level `properties` table instead of a dict on every item: `{"columns": [<key field>, <property>, …], "rows": [[<key>, <value>, …], …]}`. The first column is the item's key field (`primary_key` or `key`), cells are `null` where an entity lacks a property, and entities with no known properties have no row. The table is absent when no entity has properties.
 
+**Calibration contract:** every tool that reports a verdict on a pattern (an anomaly flag, count, rate, severity or classification) adds one top-level `calibration` object naming the contract behind it: `{status, guarantee, scope, n_ref, calibrated_at}`, plus `reason` when `status` is `"untested"`. `sphere_overview` puts it on each pattern entry; tools that span several patterns (`passive_scan`, `cross_pattern_profile`, `composite_risk`, `composite_risk_batch`) return `calibration: {pattern_id: {…}}` once per pattern. `status`: `"drift"` when rows written since the calibration no longer follow its population (the `check_alerts` drift checks: `alarm_rate_drift`, `population_drift`, `calibration_drift`), else `"stale"` when the calibration is older than 60 days (`calibration_age`), else `"untested"` with `reason: "too_few_rows"` when rows were written since the calibration but fewer than 100 (too few for the drift checks), else `"ok"` (tested and not rejected, or every row is in the calibration population). `guarantee`: `"marginal"` on a calibrated pattern (non-empty `score_dims`): each later row is flagged with probability at most α while the population does not move — a marginal guarantee per row, not a cap on a batch (`check_alerts` tests the batch); `"none"` on a pattern flagged by θ, when `status` is `"drift"`, and once rows were written after a reference calibrated in sample (built before out-of-fold calibration; it over-flags them). Read `guarantee` together with `status`. `scope`: `"group"` when each group has its own reference (`score_per_group`) or its own θ (`group_by_property` on a θ pattern), or each mixture component its own θ (`gmm_n_components`), else `"global"`. `n_ref`: rows in the reference (the smallest group's or component's when per group; the population size on a θ pattern with one θ). On a `score_per_group` pattern, `explain_anomaly` and `investigate_entity` narrow `scope` and `n_ref` to the entity's own reference: `"group"`, `"pooled"` (the small groups calibrated together) or `"global"` (a group without a reference of its own). `calibrated_at`: when the reference (or θ) was last fitted, ISO 8601. The object describes the session's open sphere (main or the branch it was opened on). When it cannot be read the tool answers without it and names `calibration` in `failed_parts`.
+
+**One verdict, two rules:** every count, rate and per-row `is_anomaly` a tool reports is the stored `is_anomaly` flag, decided at build / recalibration time by one of two rules. A calibrated pattern (non-empty `score_dims`) flags a row when its p-value is inside the alarm budget, `conformal_p ≤ α` (α = 1 − `anomaly_percentile`/100); a pattern flagged by θ flags it when `delta_norm ≥ θ` (the row's group θ on a pattern with `group_by_property`). The `calibration` object says which rule stands behind a response: `guarantee` is `"marginal"` only under the p-value rule. A θ pattern has no p-value, so its rows carry no `conformal_p` (`find_anomalies`, `get_polygon`, `explain_anomaly`, `assess_anomaly_certainty`, `cross_pattern_profile`), and `composite_risk` lists it with `excluded: "flagged_by_theta"` instead of combining it. Tools never re-threshold the stored `conformal_p`. The same words mean the same thing in the Python API and in Spark (`calibration_status`).
+
+**Per-dimension evidence:** a dimension is named by its bare name (`tx_count`, not `_d_tx_count`; inputs such as `dim_mask` accept both), and every per-dimension entry reads `{dim, z | delta, pct_of_total}`: `z` is the rank-Gaussian coordinate on a calibrated pattern, `delta` the stored standardised deviation on a θ pattern, and `pct_of_total` the dimension's share of the evidence in percent (0–100). `anomaly_dimensions` and `anomaly_summary` `top_driving_dimensions` keep dimensions with at least 5 % of the evidence (`anomaly_dimensions`: the top 3); `explain_anomaly` `top_dimensions` lists every dimension with a share.
+
+**Severity:** verdict grades use one scale, `normal < low < medium < high < extreme` (`explain_anomaly` `severity`, `trace_root_cause` nodes, `sphere_overview` profiling alerts); `assess_anomaly_certainty` grades its certainty `high`, `medium`, `low` or `contested`. `drift_verdict`, investigation strength and conformance rule severities are their own scales.
+
 **Related properties:** tools that return polygons with edges (`find_anomalies`, `get_event_polygons`) keep only the structural edge fields (`line_id`, `point_key`, `status`, `direction`, `is_jumpable`) and put the properties of the entities at the other end of each edge in `related_properties`: one table per line, `{"<line_id>": {"columns": ["point_key", …], "rows": [[key, …], …]}}`, one row per entity however many edges reference it.
 
 ---
@@ -104,16 +112,16 @@ Returns performance and cache statistics for the current session.
 
 ### `sphere_overview`
 
-Population summary for all patterns (or one pattern). Returns anomaly rates, calibration health, geometry mode, and optional temporal/forecast data.
+Population summary for all patterns (or one pattern). Returns anomaly rates, the calibration contract of each pattern, geometry mode, and optional temporal/forecast data.
 
-**Performance:** `detail="summary"` is instant (O(1)).  `detail="full"` runs event-rate-divergence scans that cross-reference event anomalies per anchor entity — on large spheres (>100K entities or >1M events) this can take **minutes**.  Use `"summary"` for interactive exploration; reserve `"full"` for deep-dive diagnostics.
+**Performance:** `detail="summary"` is fast: it reads sphere metadata, and for `calibration` only the rows written since the last calibration (cached per day).  `detail="full"` runs event-rate-divergence scans that cross-reference event anomalies per anchor entity — on large spheres (>100K entities or >1M events) this can take **minutes**.  Use `"summary"` for interactive exploration; reserve `"full"` for deep-dive diagnostics.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `pattern_id` | string | `null` | Scope to one pattern; omit for all |
-| `detail` | string | `"summary"` | `"summary"` = O(1), no I/O; `"full"` = adds temporal_quality and calibration staleness (**slow on large spheres**) |
+| `detail` | string | `"summary"` | `"summary"` = fast; `"full"` = adds temporal_quality, forecast trends and event-rate divergence (**slow on large spheres**) |
 
-**Response shape:** `{"patterns": [...per-pattern entries...], "cross_pattern_discrepancy": dict | null, "advice_by_warning_type": {type: advice}}`. `advice_by_warning_type` holds the remediation text for each `dim_quality_warnings[].type` once; it is absent when no pattern has warnings. The `cross_pattern_discrepancy` field is populated only when `pattern_id` is omitted and the sphere has at least two patterns sharing the same `entity_line`; otherwise it is `null`. Each `pairs[]` entry carries `pattern_a`, `pattern_b`, `shared_line`, the four bucket counts (`n_anomalous_only_in_a`, `n_anomalous_only_in_b`, `n_anomalous_in_both`, `n_anomalous_in_neither`), and `jaccard_anomaly_overlap` (intersection-over-union of anomalous primary_keys, `null` when both anomaly sets are empty).
+**Response shape:** `{"patterns": [...per-pattern entries...], "cross_pattern_discrepancy": dict | null, "advice_by_warning_type": {type: advice}, "advice_texts": {ref: advice}}`. `advice_by_warning_type` holds the remediation text for each `dim_quality_warnings[].type` once; it is absent when no pattern has warnings. A type whose advice differs between warnings (`dead_dim` on a score dim, a non-score dim of a calibrated pattern, or a θ pattern) keeps it per warning: a text that repeats is sent once in `advice_texts` (`{ref: text}`) and the warning carries `advice_ref`; a text that occurs once stays inline as `advice`. The `cross_pattern_discrepancy` field is populated only when `pattern_id` is omitted and the sphere has at least two patterns sharing the same `entity_line`; otherwise it is `null`. Each `pairs[]` entry carries `pattern_a`, `pattern_b`, `shared_line`, the four bucket counts (`n_anomalous_only_in_a`, `n_anomalous_only_in_b`, `n_anomalous_in_both`, `n_anomalous_in_neither`), and `jaccard_anomaly_overlap` (intersection-over-union of anomalous primary_keys, `null` when both anomaly sets are empty).
 
 **Returns per pattern:**
 
@@ -121,19 +129,17 @@ Population summary for all patterns (or one pattern). Returns anomaly rates, cal
 |-------|-------------|
 | `pattern_id` | Pattern identifier |
 | `entity_count` | Total entities in the pattern |
-| `anomaly_rate` | Fraction of entities flagged as anomalous: on calibrated patterns (non-empty `score_dims`) those with `is_anomaly = true` (the stored alarm-budget flag); on other patterns those with `delta_norm >= theta_norm`. This is the same count `find_anomalies` and `anomaly_summary` use. |
-| `anomaly_rate_source` | `"is_anomaly"` when the count is taken from the stored alarm-budget flag (calibrated pattern); `"delta_norm_scan"` when it is a live filter on `delta_norm >= theta_norm`. |
-| `theta_norm` | Shape-space radius at the anomaly percentile. The anomaly boundary only on patterns without the calibrated score; on calibrated patterns (non-empty `score_dims`) the boundary is `conformal_p ≤ 1 − anomaly_percentile/100` |
+| `anomaly_rate` | Fraction of entities with the stored `is_anomaly` flag (see [One verdict](#hypertopos-mcp--tool-reference)) — the same count `find_anomalies` and `anomaly_summary` use. `null` when the pattern has no entities. |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` — see [Calibration contract](#hypertopos-mcp--tool-reference) |
+| `theta_norm` | (patterns flagged by θ only) Shape-space radius at the anomaly percentile — the anomaly boundary. Absent on calibrated patterns, where the boundary is `conformal_p ≤ 1 − anomaly_percentile/100` |
 | `mean_delta_norm` | Population mean distance from centroid |
 | `geometry_mode` | `"binary"`, `"continuous"`, or `"mixed"` — see below |
-| `calibration_health` | `"good"` (1–20% anomaly rate), `"suspect"` (<1% or >20%), `"poor"` (<0.1% or >30%) |
-| `calibration_drift_pct` | Drift from calibrated mu/sigma since last full recalibration |
-| `calibration_stale` | `true` when drift exceeds soft threshold (5%) |
-| `calibration_blocked` | `true` when drift exceeds hard threshold (20%); appends blocked |
+| `calibration_health` | (patterns flagged by θ only) `"good"` (1–20% anomaly rate), `"suspect"` (<1% or >20%), `"poor"` (<0.1% or >30%). Absent on calibrated patterns, whose rate is the alarm budget by construction |
+| `theta_sensitivity_summary` | (patterns flagged by θ only, when the build recorded it) `{stable_band_from, stable_band_to, stable_band_length, n_cliffs, theta_at_p95}`: how θ moves across nearby percentiles. Absent on calibrated patterns |
 | `inactive_ratio` | Fraction of anchor entities at the dominant low-activity mode (only reported when >25% of population is below median). See below. |
 | `has_temporal` | `true` when the pattern has temporal slices |
-| `profiling_alerts[]` | Dimension-level outlier clusters detected at build time. Each entry: `{entity_line, dimension, p25, p50, p75, p99, max, ratio, alert}` where `alert` is `"extreme cluster"` (ratio > 3.0) or `"moderate cluster"` (ratio 1.5–3.0). Absent = no outlier concentration. |
-| `dim_quality_warnings[]` | Silent build-time failures of z-score / `delta_norm` semantics. Each entry: `{type, dim_label, reason}` (pattern-level auditors also carry `evidence_value` + `threshold`); the remediation text is in the top-level `advice_by_warning_type[type]` (kept inline as `advice` only when one type carries different texts). Four `type` values: `"dead_dim"` (sigma_diag below 1e-10 — zero variance, z-score undefined, the dim contributes nothing meaningful and silently dilutes other dims' signal), `"sparse_dim"` (median == 0 with p99 > 0 — mostly-zero with rare nonzero, gaussian z-score assumption is wrong; Bregman divergence with poisson / bernoulli kind tag is the correct distance), `"dominant_dim_mass"` (pattern-level: one dim accounts for ≥70% of population p99-tail variance — the pattern is effectively a one-dim detector; cross-check per-polygon `reliability_flags.single_dim_driven` incidence on top-N anomalies), and `"negative_space"` (gaussian-declared dim with median == 0 — the gaussian z-score is wrong because the empirical distribution is point-mass-at-zero rather than centered on the mode; re-declare with `kind='bernoulli'` or `kind='poisson'`). `reason` carries the offending value; the advice text is concrete remediation. Use the pattern-level types (`dominant_dim_mass` and `negative_space`) to spot sphere-level calibration problems before drilling into per-entity anomalies. Computed from cached pattern state, sub-millisecond, no storage scan. Absent = no failure mode detected. |
+| `profiling_alerts[]` | Dimension-level outlier clusters detected at build time. Each entry: `{entity_line, dimension, p25, p50, p75, p99, max, ratio, alert}` where `alert` starts with `"extreme cluster"` (ratio > 3.0) or `"medium cluster"` (ratio 1.5–3.0). Absent = no outlier concentration. |
+| `dim_quality_warnings[]` | Silent build-time failures of z-score / `delta_norm` semantics. Only the pattern's own dims are audited. On a calibrated pattern (`score_dims`), which ranks each score dim, kind tags and the z-score shape never reach the verdict: only `dead_dim`, `below_scale_floor` and `signed_tail_concentration` are reported there (`sparse_dim`, `negative_space`, `kind_mismatch` and `dominant_dim_mass` describe the declared kind and z-score scale, which the verdict does not use). Each entry: `{type, dim_label, reason}` (pattern-level auditors also carry `evidence_value` + `threshold`); the remediation text is in the top-level `advice_by_warning_type[type]` (kept inline as `advice` only when one type carries different texts). Per-dim and pattern-level `type` values: `"dead_dim"` (sigma_diag at or below the build's scale floor of 0.01, where every sigma is floored, and the values do not vary — on a calibrated pattern a score dim is judged on its score reference, which ranks the values, any other dim on the cached min / max; the dim is constant, its z-score means nothing and the dim silently dilutes other dims' signal; on a calibrated pattern it fires for every dim: a score dim adds nothing to the verdict, any other dim adds nothing to the `delta_norm`-based tools; a property column — a 0/1 presence flag whose scale floor is 0.2, not 0.01 — is dead when every row has it or none does, while a rare flag at that floor is not reported; the `dead_dimensions` of `find_clusters`, `get_centroid_map` and `contrast_populations` name the same dims), `"below_scale_floor"` (sigma_diag at the floor while the values vary — their spread is smaller than the floor, as for a column of tiny values: not dead, and a calibrated score dim still counts in the verdict, but `delta_norm`-based tools such as drift, similarity and clusters see almost no change on it; rescale the column, e.g. log or a unit change), `"sparse_dim"` (median == 0 with p99 > 0 — mostly-zero with rare nonzero, gaussian z-score assumption is wrong; Bregman divergence with poisson / bernoulli kind tag is the correct distance), `"dominant_dim_mass"` (pattern-level: one dim accounts for ≥70% of population p99-tail variance — the pattern is effectively a one-dim detector; cross-check per-polygon `reliability_flags.single_dim_driven` incidence on top-N anomalies), and `"negative_space"` (gaussian-declared dim with median == 0 — the gaussian z-score is wrong because the empirical distribution is point-mass-at-zero rather than centered on the mode; re-declare with `kind='bernoulli'` or `kind='poisson'`). `reason` carries the offending value; the advice text is concrete remediation. Use the pattern-level types (`dominant_dim_mass` and `negative_space`) to spot sphere-level calibration problems before drilling into per-entity anomalies. Computed from cached pattern state (plus the stored score reference's quantile sketch on a calibrated pattern), no data scan. Absent = no failure mode detected. |
 | `trends[]` | Per-metric population forecasts when pre-computed data exists: `{metric, current_value, forecast_value, direction, horizon, reliability}`. Metrics: `anomaly_rate`, `mean_delta_norm`, `entity_count`. Direction: `"rising"`, `"falling"`, `"stable"`. Uses Holt's double exponential smoothing (alpha=0.3). |
 | `temporal_quality` | (`detail="full"` only) `{signal_quality: "persistent"/"volatile"/"mixed"/"insufficient_data"}` (`"insufficient_data"` = no anomalous slice is followed by another slice, so persistence cannot be measured) — persistence of anomaly signals across time slices |
 | `event_rate_divergence_alerts[]` | (`detail="full"`, anchor patterns only) Entities with high event anomaly rate (>15%) but below-theta static delta_norm — invisible to `find_anomalies`. Each entry: `{pattern_id, event_pattern_id, entity_key, event_anomaly_rate, delta_norm, theta_norm, alert}`. Top 20 by rate. Absent = no divergence detected. |
@@ -518,18 +524,19 @@ Reads the polygon (current geometric shape) for the entity at the current naviga
 | `delta_by_dim` | Compact format: the same delta as a `{dim: value}` map |
 | `delta_norm` | L2 norm of delta vector |
 | `score_rank_pct` | Rank of the entity's anomaly score in the population (0–100): `anomaly_score` on calibrated patterns, `delta_norm` otherwise |
-| `is_anomaly` | Calibrated patterns: `conformal_p ≤ 1 − anomaly_percentile/100` (the alarm budget). Other patterns: `delta_norm > theta_norm` |
+| `is_anomaly` | The stored verdict (see [One verdict](#hypertopos-mcp--tool-reference)): calibrated patterns `conformal_p ≤ 1 − anomaly_percentile/100` (the alarm budget); other patterns `delta_norm ≥ theta_norm` |
 | `edges[]` | Alive edges: `{line_id, point_key, direction}` |
 | `related_properties` | Properties of the entities the edges point to, one `{columns: [point_key, …], rows}` table per line (event polygons) |
 | `properties` | The entity's own row; for anchor entities compact format keeps text values (dropped names in `omitted.properties`), an event keeps its whole row |
-| `dim_edges[]` | Compact format: the alive dimension-line edges (no point key, not jumpable) as a list of line ids instead of one `edges[]` entry each; `edges[]` then holds the entity edges only. The full format keeps them in `edges[]`. |
-| `anomaly_dimensions[]` | When `is_anomaly=true`: top dimensions driving the anomaly — `{dim, label, delta, contribution_pct}`. `contribution_pct` = % of `delta_norm²` from this dimension; dimensions < 5% excluded; top 3 shown. On a calibrated pattern: `{dim, z, mahal_share}` — the score dimension, its rank-Gaussian coordinate and its share of the `mahal` evidence, the split `explain_anomaly.top_dimensions` reports. |
-| `witness` | Minimal subset of dimensions that certifies the anomaly alone: `{witness_size, witness_dims[], delta_norm}`. Patterns without the calibrated score only |
-| `repair` | Minimal subset of dimensions to fix to become non-anomalous: `{repair_size, repair_dims[], residual_norm}`. Patterns without the calibrated score only |
+| `dim_edges[]` | Compact format: the alive dimension-line edges (no point key, not jumpable) as a list of dimension names (the pattern's dimension labels, a derived dimension by its bare name) instead of one `edges[]` entry each; `edges[]` then holds the entity edges only. The full format keeps them in `edges[]`. |
+| `anomaly_dimensions[]` | When `is_anomaly=true`: the top 3 dimensions driving the anomaly, each with at least 5 % of the evidence (see [Per-dimension evidence](#hypertopos-mcp--tool-reference)). On a calibrated pattern `{dim, z, pct_of_total}`: the score dimension, its rank-Gaussian coordinate and its share (percent) of the calibrated evidence, the split `explain_anomaly.top_dimensions` reports. On a θ pattern `{dim, delta, pct_of_total}`: the stored delta and its share (percent) of `delta_norm²`. |
+| `witness` | Minimal subset of dimensions that certifies the anomaly alone: `{witness_size, witness_dims[], delta_norm}`, each dimension `{dim, delta}`. Patterns without the calibrated score only |
+| `repair` | Minimal subset of dimensions to fix to become non-anomalous: `{repair_size, repair_dims[], residual_norm}`, each dimension `{dim, delta}`. Patterns without the calibrated score only |
 | `anomaly_score` | Calibrated patterns: the fused evidence score (mean of the population ranks of the pattern's `score_axes`) — higher = more anomalous. Omitted when it equals `delta_norm` |
-| `conformal_p` | Conformal p-value against the fitted population — the fraction of the calibration reference scoring at least as high; lower = more anomalous |
+| `conformal_p` | Calibrated patterns only: conformal p-value against the fitted population — the fraction of the calibration reference scoring at least as high; lower = more anomalous. Absent on a θ pattern, whose verdict is `delta_norm` against θ |
 | `score_delta` | Calibrated patterns: `{dim: z}` over `score_dims`, the rank-Gaussian coordinates the score is computed on |
-| `theta_norm` | Patterns without the calibrated score: the anomaly threshold `delta_norm` is compared with |
+| `theta_norm` | Patterns without the calibrated score: the anomaly threshold `delta_norm` is compared with (the row's group θ on a pattern with `group_by_property`); `witness` and `repair` are taken against it |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` — see [Calibration contract](#hypertopos-mcp--tool-reference) |
 | `n_anomalous_dims` | (precision stack) Count of dimensions above p99 threshold |
 | `bregman_divergence` | Distribution-aware anomaly distance (sum of per-dimension Bregman terms). |
 | `anomaly_confidence` | Bootstrap stability score (0–1). Omitted when bootstrap was skipped (N > 50K, `group_by_property`) and on calibrated patterns. |
@@ -546,18 +553,22 @@ Reads the temporal solid (deformation history) for an entity without changing na
 | `timestamp_from` | string | `null` | ISO-8601 lower bound (inclusive) to reduce payload |
 | `timestamp_to` | string | `null` | ISO-8601 upper bound (exclusive) to reduce payload |
 
-**Returns:** `slices[]` (temporal snapshots, oldest first), `num_slices`, `base_polygon` (the entity's current polygon, as `get_polygon`). Compact format: `base_polygon` compacted as in `get_polygon`, slices without null `changed_property` / `changed_line_id`, and one `slice_dim_labels` header naming the components of every slice's positional `delta_snapshot` (slices may carry fewer dims than the pattern — the leading ones).
+**Returns:** `slices[]` (temporal snapshots, oldest first), `num_slices`, `base_polygon` (the entity's current polygon, as `get_polygon`), `theta_norm` (patterns flagged by θ only; absent on calibrated patterns), `inactive_slice_indices` (positions in `slices` of windows without events; present only when there are some — such a window holds the same "absence" vector every time and is not a position of the entity); which dimensions vary over time is read from the entity's whole stored history, so a time-filtered call marks each window as the unfiltered call does). Compact format: `base_polygon` compacted as in `get_polygon`, slices without null `changed_property` / `changed_line_id`, and one `slice_dim_labels` header naming the components of every slice's positional `delta_snapshot` (slices may carry fewer dims than the pattern — the leading ones).
 
-When `num_slices >= 3`, also returns `forecast`:
+When the solid has at least 3 active slices, also returns `forecast`, extrapolated from the active slices only. The last window of the data usually runs past the last event the sphere was built from (`temporal_data_end`, recorded at build), so it covers only part of its span and holds a partial count: when the entity's last active slice is that window, the forecast extrapolates from the slices before it (and needs 3 of them), while staleness is still judged on it. Spheres built before the data end was recorded keep that slice:
 
 | Forecast field | Description |
 |----------------|-------------|
-| `predicted_delta_norm` | Predicted `‖delta‖` at next version |
-| `forecast_is_anomaly` | Will the entity cross the anomaly threshold? |
-| `current_is_anomaly` | Is it anomalous now? |
+| `predicted_delta_norm` | Predicted slice `‖delta‖` at the next window |
+| `current_is_anomaly` | Is it anomalous now? The stored verdict (`is_anomaly` of `base_polygon`) on every pattern, so on a θ pattern with per-group statistics or mixture components it is the row's own group θ that decided it, not the population `theta_norm` |
+| `last_slice_delta_norm` | Calibrated patterns: `‖delta‖` of the last active slice the forecast uses (a partial last window left out), on the same per-window scale as `predicted_delta_norm` — compare the two for the trend |
+| `current_delta_norm` | Other patterns: `base_polygon.delta_norm` |
+| `forecast_is_anomaly` | Other patterns only: will the predicted slice cross the anomaly threshold? A calibrated pattern's verdict is not a threshold, so no forecast verdict is given there |
 | `reliability` | `"high"` (≥10 slices, r²≥0.7), `"medium"` (≥5 slices or r²≥0.4), `"low"` |
-| `stale_forecast_warning` | Present when last temporal slice is >180 days old; `reliability` overridden to `"low"` |
-| `forecast_dims` / `forecast_theta_norm` | Present when the slices carry fewer dims than the pattern: the dims the prediction covers and the anomaly threshold over those same dims, which `forecast_is_anomaly` is judged against |
+| `stale_forecast_warning` | Present when the entity's last active slice starts more than 180 days before the population's latest data (the recorded time of the last event; on older spheres the end of the latest window); `reliability` overridden to `"low"` |
+| `forecast_dims` / `forecast_theta_norm` | Other patterns, when the slices carry fewer dims than the pattern: the dims the prediction covers and the anomaly threshold over those same dims, which `forecast_is_anomaly` is judged against |
+
+Slices hold per-window values, so their `delta_norm` lives on a different scale than the whole-history `base_polygon`; read the forecast as a trend of the slices, not as a prediction of the next base polygon.
 
 **Notes:** Does not change navigator position. Event patterns are immutable (`num_slices` always 0). `base_polygon` is the current state; the history is in `slices`.
 
@@ -579,7 +590,7 @@ Lists polygons for a specific entity in an event pattern.
 | `sample_pct` | float | `null` | Draw a fraction (0.0–1.0) of polygons. Mutually exclusive with `sample`. |
 | `seed` | int | `null` | Random seed for reproducible sampling |
 
-**Returns:** `polygons[]` (no per-polygon `type`; `pattern_id` only when it differs from the requested one), `properties` (each event's own row from the event line — amount, date, … — keyed by `primary_key`), `related_properties` (the referenced entities' properties, one table per line; see [Related properties](#hypertopos-mcp--tool-reference)), `total` (unfiltered count for entity), `total_unfiltered` (all entries regardless of filters), `capped_warning` when `top_n` was reduced by the adaptive cap. Anomalous polygons carry `anomaly_dimensions`; compact format drops their positional `delta`, and `dim_labels` is attached while any polygon keeps one.
+**Returns:** `polygons[]` (no per-polygon `type`; `pattern_id` only when it differs from the requested one), `properties` (each event's own row from the event line — amount, date, … — keyed by `primary_key`), `related_properties` (the referenced entities' properties, one table per line; see [Related properties](#hypertopos-mcp--tool-reference)), `total` (unfiltered count for entity), `total_unfiltered` (all entries regardless of filters), `capped_warning` when `top_n` was reduced by the adaptive cap, `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)). Anomalous polygons carry `anomaly_dimensions`; compact format drops their positional `delta`, and `dim_labels` is attached while any polygon keeps one.
 
 **Hard cap:** Adaptive — computed from edge count to stay under ~50K chars (e.g. 15 for 10-edge patterns, 18 for 8-edge patterns). Use `offset` for pagination or `aggregate` for bulk counts.
 
@@ -596,7 +607,7 @@ get_event_polygons("2", "tx_pattern", top_n=10, offset=10)  # page 2
 
 Lists the `top_n` entities most likely to be anomalous in a pattern, ranked by the pattern's own score — the screening question "which 100 accounts should an analyst see first".
 
-**Calibrated patterns** (non-empty `score_dims` in `get_sphere_info`; every continuous anchor pattern whose dimensions are point properties): the selection is the stored `is_anomaly` — `conformal_p ≤ 1 − anomaly_percentile/100`, the calibrated alarm budget (at the 95th percentile, at most 5 % of the population is flagged; entities scored later keep that budget while the population does not move) — and the order is `conformal_p` ascending, then `anomaly_score` descending. θ is not the boundary on these patterns, so the shape-space options `radius`, `metric="Linf"`, `dimension_weights`, `rank_by="delta_norm"` / `"signed_confidence"`, `boundary_aware` and `min_confidence > 0` raise an error. **Other patterns** (event, GMM, discrete) rank by `delta_norm` against θ and accept every option.
+**Calibrated patterns** (non-empty `score_dims` in `get_sphere_info`; every continuous anchor pattern whose dimensions are point properties): the selection is the stored `is_anomaly` — `conformal_p ≤ 1 − anomaly_percentile/100`, the calibrated alarm budget (at the 95th percentile, at most 5 % of the fitted population is flagged; each entity scored later is flagged with probability at most 5 % while the population does not move — a marginal guarantee per row, not a cap on a batch; `check_alerts` tests the batch) — and the order is `conformal_p` ascending, then `anomaly_score` descending. θ is not the boundary on these patterns, so the shape-space options `radius`, `metric="Linf"`, `dimension_weights`, `rank_by="delta_norm"` / `"signed_confidence"`, `boundary_aware` and `min_confidence > 0` raise an error. **Other patterns** (event, GMM, discrete) rank by `delta_norm` against θ and accept every option; their rows carry no `conformal_p`, because their verdict is not a p-value.
 
 There is no entity-level FDR: the conformal p-values of the fitted population are its own ranks, so a BH / Storey cut over them cannot reject anything beyond the alarm budget. `fdr_alpha` is the level of the **cell gate** (`fdr_resolution` / `fdr_temporal_resolution`), which tests whether a region holds more anomalies than its size predicts.
 
@@ -622,18 +633,18 @@ There is no entity-level FDR: the conformal p-values of the fitted population ar
 | `dimension_weights` | dict | `null` | Optional `{dim_name: float}` mapping. Each weight multiplies the corresponding dim's contribution to the rank score before computing `delta_norm`. Missing dims default to `1.0`; explicit `0.0` silences a dim. Requires `metric` in `"L2"` or `"Linf"` (Bregman is precomputed and cannot be reweighted). Use to discount dims that fail a stratified correlation gate (NOISE → `0.0`, HEAVY-TAIL → `0.5`). Validates dim names against the pattern's labels and rejects negative / non-finite / non-numeric weights; `{}` is the same as `null`. Only `delta_norm` on the returned polygons is the weighted score; `delta`, `is_anomaly`, `bregman_divergence` and `score_rank_pct` come from storage. Patterns without the calibrated score only. |
 | `sample_size` | int | `null` | Cap on geometry rows scanned. When set below the population size, a random sample is drawn before threshold filtering and ranking. Forces the in-process scan path. `null` = scan full population. |
 | `boundary_aware` | bool | `false` | Stratified sampling — when `true`, half of `sample_size` is drawn from entities within `[0.8 × theta_norm, 1.2 × theta_norm]` (boundary band), the rest from the complement. Requires `sample_size`. Surfaces boundary cases under-represented under uniform sampling — useful for calibration audits. Patterns without the calibrated score only. |
-| `summary` | bool | `null` | `null` follows the session response format: compact drops positional `delta` (polygons and clusters; `anomaly_dimensions` and labels stay) and numeric `properties` columns except the ranked / filtered ones, listed in `omitted`; full keeps everything and adds `dim_labels`. `true`: no delta (polygons and clusters), edges or properties (smallest); each polygon keeps `primary_key`, `delta_norm`, `anomaly_score`, `conformal_p`, `is_anomaly`, `score_rank_pct`, `bregman_divergence`, the cell-gate fields, `reliability_flags` and `anomaly_dimensions` — call `get_polygon` for full per-polygon detail. `false`: everything. |
+| `summary` | bool | `null` | `null` follows the session response format: compact drops positional polygon `delta` (`anomaly_dimensions` stay) and numeric `properties` columns except the ranked / filtered ones, listed in `omitted`; full keeps everything and adds `dim_labels`. `true`: no polygon delta, edges or properties (smallest); each polygon keeps `primary_key`, `delta_norm`, `anomaly_score`, `conformal_p`, `is_anomaly`, `score_rank_pct`, `bregman_divergence`, the cell-gate fields, `reliability_flags` and `anomaly_dimensions` — call `get_polygon` for full per-polygon detail. `false`: everything. |
 
 The `edges` list on each polygon (when present) keeps only jumpable entity edges: degenerate dim-line edges with an empty `point_key` are dropped for response size (an empty list is omitted; `total_edges` / `alive_edges` still report the counts). `get_polygon` returns the full edge list including dim lines.
 
-**Returns:** `polygons[]`, `properties` (entity properties keyed by `primary_key`, see [Properties table](#hypertopos-mcp--tool-reference); absent with `summary=true`), `related_properties` (properties of entities referenced by polygon edges, one table per line), `clusters[]`, `total_found` (total flagged), `found` (polygons in this page), `ranked_by` (`anomaly_score`, `delta_norm`, the `rank_by` value or the `rank_by_property` name), `capped_warning` when top_n was reduced. A calibrated pattern orders by `conformal_p` ascending, then `anomaly_score` descending: the two agree within one calibration, and rows added by incremental ingest (scored without the event axis) compare with built rows only by their p-value. On large patterns without the calibrated score, entities with an equal `delta_norm` are ordered by `primary_key`, so pages taken with `offset` do not overlap.
+**Returns:** `polygons[]`, `properties` (entity properties keyed by `primary_key`, see [Properties table](#hypertopos-mcp--tool-reference); absent with `summary=true`), `related_properties` (properties of entities referenced by polygon edges, one table per line), `clusters[]` (the returned anomalies grouped by driving dimension, shaped as in `anomaly_summary`), `total_found` (total stored `is_anomaly` flags), `found` (polygons in this page), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)), `ranked_by` (`anomaly_score`, `delta_norm`, the `rank_by` value or the `rank_by_property` name), `capped_warning` when top_n was reduced. A calibrated pattern orders by `conformal_p` ascending, then `anomaly_score` descending: the two agree within one calibration, and rows added by incremental ingest (scored without the event axis) compare with built rows only by their p-value. On large patterns without the calibrated score, entities with an equal `delta_norm` are ordered by `primary_key`, so pages taken with `offset` do not overlap.
 
 Each polygon in `polygons[]` includes (no per-polygon `type` or `pattern_id`; both are constant for the call):
 
 | Field | Description |
 |-------|-------------|
-| `anomaly_score`, `conformal_p`, `score_rank_pct` | Calibrated patterns: the fused evidence score, its conformal p-value against the fitted population, and its population rank (0–100). Patterns without the score carry `conformal_p` and `score_rank_pct` on `delta_norm`; `anomaly_score` is omitted when it equals `delta_norm`. |
-| `score_group` | Present on per-group calibrated patterns (`score_per_group: true`): the key of the reference that scored this entity — the group name, `"(small groups)"` for the pool, or `null` when the entity was scored against the whole population (unseen group or undersized pool). Omitted on patterns without per-group references. |
+| `anomaly_score`, `conformal_p`, `score_rank_pct` | Calibrated patterns: the fused evidence score, its conformal p-value against the fitted population, and its population rank (0–100). Patterns flagged by θ carry `score_rank_pct` on `delta_norm` and no `conformal_p` (their verdict is `delta_norm` against θ, not a p-value); `anomaly_score` is omitted when it equals `delta_norm`. |
+| `score_group` | Present on per-group calibrated patterns (`score_per_group: true`): the key of the reference that scored this entity — the group name, `"(small groups)"` for the pool, or `null` when the entity was scored against the whole population (unseen group or undersized pool). On patterns with mixture components (`gmm_n_components`): the index (`"0"`, `"1"`, …) of the component the entity was measured and flagged in. Omitted on other patterns. |
 | `bregman_divergence` | Distribution-aware anomaly distance (sum of per-dimension Bregman terms). |
 | `anomaly_confidence` | Bootstrap stability score (0–1): fraction of bootstrap resamples in which the entity is classified as anomalous. Omitted when bootstrap was skipped (N > 50K, `group_by_property`) and on calibrated patterns. |
 | `total_impact` | Aggregate L2 norm of leave-one-out impact on coordinate calibration. Absent when the pattern is event-type or calibrated (the classes are flips of the θ verdict); `null` when `N<2` or the storage backend lacks shape reconstruction prerequisites. Use `find_calibration_influencers` for the full per-dim breakdown + classification context. |
@@ -650,7 +661,7 @@ page1 = find_anomalies("tx_pattern", top_n=25, offset=25)
 # Stop when offset >= page0["total_found"]
 ```
 
-**Emerging anomalies** (`include_emerging=True`): each entry has `primary_key`, `current_delta_norm`, `predicted_delta_norm` (one step ahead), `reliability`. Requires ≥3 temporal slices per entity. Empty on a calibrated pattern, with `emerging_note`.
+**Emerging anomalies** (`include_emerging=True`): each entry has `primary_key`, `current_delta_norm`, `predicted_delta_norm` (one step ahead), `reliability`, and the forecast's caveats when they apply: `forecast_dims` / `forecast_theta_norm` (the forecast was judged on the sliced dims only) and `stale_warning`. The forecast is the one `get_solid` reports: it needs ≥3 active slices, leaves out a partial last window, and judges the present by the stored verdict. Empty on a calibrated pattern, with `emerging_note`.
 
 ---
 
@@ -661,9 +672,9 @@ Statistical overview of the anomaly population for a pattern.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `pattern_id` | string | required | Pattern to summarize |
-| `max_clusters` | int | `20` | Maximum anomaly clusters to return. Continuous-dimension patterns can produce 50k+ unique cluster shapes — the default cap keeps response size manageable. Set `0` for unlimited. |
+| `max_clusters` | int | `20` | Maximum anomaly clusters to return (there are at most two per dimension). Set `0` for unlimited. |
 
-**Returns:** `count`, `rate`, `clusters[]` (anomaly shape clusters; each `label` names up to three elevated and three missing dimensions, as in `find_anomalies`; compact format drops each cluster's positional `delta`), `delta_norm_percentiles` (`p50/p75/p90/p95/p99/max`), `top_driving_dimensions[]` (aggregate per-dimension contribution across all anomalies). On a calibrated pattern the anomalies are the stored `is_anomaly` set, while `clusters` and `top_driving_dimensions` describe their shape-space `delta`; for why one entity is flagged use `explain_anomaly`.
+**Returns:** `total_entities`, `total_anomalies` (stored `is_anomaly` flags), `anomaly_rate` (`null` when the pattern has no entities), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)), `clusters[]` (anomalies grouped by their signed largest coordinate, largest group first; each `{label, count, driver_mean, examples}` — `label` is `"elevated: <dim>"` or `"missing: <dim>"`, `driver_mean` the mean value of that dim over the group, `examples` up to three keys), `total_clusters` (before the `max_clusters` cut), `delta_norm_percentiles` (`p50/p75/p90/p95/p99/max`), `top_driving_dimensions[]` (`{dim, pct_of_total}`: each dimension's share, in percent, of the squared coordinates summed over every anomaly, not only the shown clusters; shares under 5 % omitted); on patterns flagged by θ also `theta_norm` and `delta_norm_distribution` (absent on calibrated patterns, where θ decides nothing). On a calibrated pattern (non-empty `score_dims`) both group and share the calibrated score coordinates (`score_delta` over `score_dims`) that decided the verdict; elsewhere the shape-space `delta`. For why one entity is flagged use `explain_anomaly`.
 
 ---
 
@@ -682,7 +693,7 @@ Aggregates the anomaly population by a property column — useful for understand
 | `keys_per_group` | int | `5` | Number of sample keys to include per group when `include_keys=true` |
 | `property_filters` | dict | `null` | Same syntax as `find_anomalies.property_filters` — narrows population before grouping |
 
-**Returns:** `groups[]` (`{value, count}`), `total_anomalies`, `ungrouped_anomalies` (count of anomalies where the group column is null or missing).
+**Returns:** `groups[]` (`{value, count}`), `total_anomalies`, `ungrouped_anomalies` (count of anomalies where the group column is null or missing), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -695,24 +706,26 @@ Why is this entity flagged? Full structured explanation combining severity, witn
 | `primary_key` | string | required | Entity key |
 | `pattern_id` | string | required | Pattern |
 
-**Returns on a calibrated pattern** (non-empty `score_dims`): `severity` (`"normal"` when `conformal_p` is above the alarm budget `alpha = 1 − anomaly_percentile/100`, otherwise `"low"` / `"medium"` / `"high"` / `"extreme"` by how far below it), `conformal_p`, `anomaly_score`, `delta_norm` (shape-space, for reference only), `temporal_slices`, `reputation`; when not normal also `bits` (`−log2 conformal_p`, the evidence), `axes` (`{axis: {rank, bits}}` — each scoring axis's population rank and its share of `bits`; the shares sum to `bits`) and `top_dimensions[]` (`{dim, z, bits, pct_of_total}`: `z` is the dim's rank-Gaussian coordinate, `bits` its share of `axes.mahal.bits`, `pct_of_total` that share as a fraction of `bits`; zero-share dims omitted). On a per-group calibrated pattern (`score_per_group: true`) the response also carries `score_group`: the key of the reference that scored this entity (same as in `find_anomalies`). No `theta_norm`, `ratio`, `witness`, `repair`, `reliability_flags` or `composite_risk` on this branch.
+**Returns on a calibrated pattern** (non-empty `score_dims`): `severity` (`"normal"` when the stored `is_anomaly` is false, otherwise `"low"` / `"medium"` / `"high"` / `"extreme"` by how far `conformal_p` sits below the alarm budget `alpha = 1 − anomaly_percentile/100`), `conformal_p`, `anomaly_score`, `delta_norm` (shape-space, for reference only), `temporal_slices`, `reputation`; when not normal also `bits` (`−log2 conformal_p`, the evidence), `axes` (`{axis: {rank, bits}}` — each scoring axis's population rank and its share of `bits`; the shares sum to `bits`) and `top_dimensions[]` (`{dim, z, bits, pct_of_total}`: `z` is the dim's rank-Gaussian coordinate, `bits` its share of `axes.mahal.bits`, `pct_of_total` that share in percent of `bits`; every dimension with a share, largest first). On a per-group calibrated pattern (`score_per_group: true`) the response also carries `score_group`: the key of the reference that scored this entity (same as in `find_anomalies`). `reliability_flags` (the same dict as on `find_anomalies` polygons: `single_dim_driven`, `dominant_dim` — equal to `top_dimensions[0].dim` — `dominant_dim_share`, `flags`). No `theta_norm`, `ratio`, `witness`, `repair` or `composite_risk` on this branch.
 
-**Returns on other patterns:** `severity` (`"normal"` / `"low"` 1.0–1.1× / `"medium"` 1.1–1.5× / `"high"` 1.5–2.5× / `"extreme"` >2.5× theta), `ratio`, `witness`, `repair`, `conformal_p`, `reputation` (`{value, anomaly_tenure}`), `composite_risk`, `top_dimensions[]`, `reliability_flags` (per-polygon triage dict matching the `find_anomalies` field: `single_dim_driven`, `dominant_dim`, `dominant_dim_share`, `low_confidence_bucket`, `confidence`, `flags` — the `dominant_dim` value agrees with `top_dimensions[0]["dim"]` for the same polygon by construction).
+Both branches also carry `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)); on a `score_per_group` pattern its `scope` and `n_ref` name the reference this entity was scored against. A θ pattern's response carries no `conformal_p`: its verdict is `delta_norm` against θ, not a p-value.
 
-On other patterns, each entry in `top_dimensions[]` is `{dim, kind, delta, pct_of_total}`: `dim` (dimension name), `kind` (`"gaussian"`, `"poisson"`, or `"bernoulli"` — the dim's distribution family, present when the sphere has dimension kinds), `delta` (signed stored delta for the dim), and `pct_of_total` (the dim's share of `delta_norm²`, i.e. `delta²` over the sum of all dims' `delta²`, in `[0, 1]`). Entries are sorted by share, so `top_dimensions[0]` is the dim whose return to its population mean drops `delta_norm` most. This is the same metric behind `is_anomaly`, `witness`, `repair`, `find_anomalies.anomaly_dimensions` and `simulate_dimension_change`; on a pattern without Cholesky whitening, setting a dim to its mean lowers `delta_norm²` by exactly its `pct_of_total`. On a Cholesky-whitened pattern the stored delta is in whitened coordinates, so the share attributes to whitened coordinate *i*. Dimensions with a zero share are omitted.
+**Returns on other patterns:** `severity` (`"normal"` when the stored `is_anomaly` is false; otherwise `"low"` <1.1× / `"medium"` 1.1–1.5× / `"high"` 1.5–2.5× / `"extreme"` ≥2.5× theta), `ratio`, `witness`, `repair`, `reputation` (`{value, anomaly_tenure}`), `composite_risk`, `top_dimensions[]`, `reliability_flags` (per-polygon triage dict matching the `find_anomalies` field: `single_dim_driven`, `dominant_dim`, `dominant_dim_share`, `low_confidence_bucket`, `confidence`, `flags` — the `dominant_dim` value agrees with `top_dimensions[0]["dim"]` for the same polygon by construction).
+
+On other patterns, each entry in `top_dimensions[]` is `{dim, kind, delta, pct_of_total}`: `dim` (dimension name), `kind` (`"gaussian"`, `"poisson"`, or `"bernoulli"` — the dim's distribution family, present when the sphere has dimension kinds), `delta` (signed stored delta for the dim), and `pct_of_total` (the dim's share of `delta_norm²` in percent, i.e. 100 × `delta²` over the sum of all dims' `delta²`). Entries are sorted by share, so `top_dimensions[0]` is the dim whose return to its population mean drops `delta_norm` most. This is the same metric behind `is_anomaly`, `witness`, `repair`, `find_anomalies.anomaly_dimensions` and `simulate_dimension_change`; on a pattern without Cholesky whitening, setting a dim to its mean lowers `delta_norm²` by exactly its `pct_of_total` percent. On a Cholesky-whitened pattern the stored delta is in whitened coordinates, so the share attributes to whitened coordinate *i*. Dimensions with a zero share are omitted.
 
 ---
 
 ### `find_diverse_explanations`
 
-K diverse hypotheses for why an entity is anomalous. Greedy selection over per-dim shares of `delta_norm²` (each dim's `delta²`, the metric behind `is_anomaly`): hypotheses are strict disjoint (each dim appears in at most one hypothesis) — the greedy adds dims to a hypothesis until joint contribution meets `min_contribution_pct`, then moves to the next. Use after `explain_anomaly` to broaden investigation paths when the single ranking is not enough — e.g. when `reliability_flags.single_dim_driven` is `true` and you want to know "what else is going on" beyond the dominant dim.
+K diverse hypotheses for why an entity is anomalous. Greedy selection over per-dim shares of `delta_norm²` (each dim's `delta²`, the metric behind `is_anomaly`): hypotheses are strict disjoint (each dim appears in at most one hypothesis) — the greedy adds dims to a hypothesis until joint contribution meets `min_contribution_share`, then moves to the next. Use after `explain_anomaly` to broaden investigation paths when the single ranking is not enough — e.g. when `reliability_flags.single_dim_driven` is `true` and you want to know "what else is going on" beyond the dominant dim.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `primary_key` | string | required | Entity id to explain |
 | `pattern_id` | string | required | Pattern the entity belongs to |
 | `n_hypotheses` | int | `3` | Requested K diverse hypotheses |
-| `min_contribution_pct` | float | `0.10` | Per-hypothesis joint share floor (0.0-1.0). Hypotheses below this floor are dropped, which drives the graceful degradation |
+| `min_contribution_share` | float | `0.10` | Per-hypothesis joint share floor as a fraction (0.0-1.0; `0.10` = 10%, while `joint_contribution_pct` reports percent 0-100). Hypotheses below this floor are dropped, which drives the graceful degradation |
 | `validate` | bool | `false` | When `true`, each hypothesis is validated by `simulate_dimension_change` (override its dims to population mu; on a calibrated pattern each score dimension is instead set to its reference median, and the `validation` block adds `conformal_p_after_override`) |
 
 **Returns:**
@@ -722,26 +735,27 @@ K diverse hypotheses for why an entity is anomalous. Greedy selection over per-d
 | `primary_key` | Echoed entity id |
 | `pattern_id` | Echoed pattern id |
 | `delta_norm` | Entity's current `delta_norm` |
-| `theta_norm` | Pattern's anomaly threshold |
+| `theta_norm` | Pattern's anomaly threshold — θ patterns only (absent on a calibrated pattern, where θ decides nothing) |
+| `calibration` | With `validate=true`: `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 | `n_hypotheses_requested` | Echoed `n_hypotheses` |
 | `n_hypotheses_returned` | Actual hypothesis count after greedy selection and floor-filtering |
 | `hypotheses[]` | Ranked list of `{hypothesis_id, dim_labels, joint_contribution_pct, narrative, validation?}` (each a minimal disjoint dim set) |
 | `diversity_score` | Mean pairwise `(1 - Jaccard)` over hypothesis dim sets, or `null` when fewer than two hypotheses are returned (no pair to compare) |
 | `degraded_reason` | `null` when K hypotheses returned, `"insufficient_diverse_mass"` when graceful degradation kicked in |
 
-**Notes:** Pure recomputation over the stored polygon; no storage scan. Hypotheses are strict disjoint — each dim appears in at most one hypothesis. When remaining mass can't meet the `min_contribution_pct` floor, fewer hypotheses are emitted with `degraded_reason="insufficient_diverse_mass"` — the correct semantic for single-dim-driven entities (no alternative diverse explanation exists). Routes through the same per-dim contribution primitive that `explain_anomaly.top_dimensions` and `reliability_flags.dominant_dim` use, so the multi-hypothesis ranking stays semantically aligned with the single-explanation surface. `validate=true` adds a `validation` sub-block per hypothesis (`{delta_norm_after_override, neutralizes_anomaly}`); on a calibrated pattern each score dimension is set to its reference median (not μ) and the block also carries `conformal_p_after_override`. On a pattern without Cholesky whitening a hypothesis with joint share `s` leaves `delta_norm_after_override² = (1 − s) · delta_norm²`, so whether it neutralizes the anomaly follows from its share. Non-finite floats sanitised to `null` on the wire. Invalid input returned as `{"error": ..., "primary_key": ...}` JSON.
+**Notes:** Pure recomputation over the stored polygon; no storage scan. Hypotheses are strict disjoint — each dim appears in at most one hypothesis. When remaining mass can't meet the `min_contribution_share` floor, fewer hypotheses are emitted with `degraded_reason="insufficient_diverse_mass"` — the correct semantic for single-dim-driven entities (no alternative diverse explanation exists). Routes through the same per-dim contribution primitive that `explain_anomaly.top_dimensions` and `reliability_flags.dominant_dim` use, so the multi-hypothesis ranking stays semantically aligned with the single-explanation surface. `validate=true` adds a `validation` sub-block per hypothesis (`{delta_norm_after_override, neutralizes_anomaly}`); on a calibrated pattern each score dimension is set to its reference median (not μ) and the block also carries `conformal_p_after_override`. On a pattern without Cholesky whitening a hypothesis with joint share `s` leaves `delta_norm_after_override² = (1 − s) · delta_norm²`, so whether it neutralizes the anomaly follows from its share. Non-finite floats sanitised to `null` on the wire. Invalid input returned as `{"error": ..., "primary_key": ...}` JSON.
 
 ---
 
 ### `assess_anomaly_certainty`
 
-How sure can I be that this entity is (or is not) anomalous? Agent-correctness composer — how confident should an investigator be in an entity's anomaly classification. Composes `explain_anomaly` (conformal_p, signed_confidence, single-dim driver), `get_entity_geometry_meta` (boundary band: `conformal_p` within `[alpha/2, 2·alpha]` of the alarm budget on calibrated patterns, `delta_norm` within `[0.8, 1.2] × theta_norm` otherwise), the focal entity's stored `conformal_p` thresholded against each of `perturbation_alphas` (sample-free FDR-alpha stability), `sphere_overview` (calibration staleness), and `cross_pattern_profile` (cross-pattern consistency) into one verdict.
+How sure can I be that this entity is (or is not) anomalous? Agent-correctness composer — how confident should an investigator be in an entity's anomaly classification. Composes `explain_anomaly` (conformal_p, signed_confidence, single-dim driver), `get_entity_geometry_meta` (boundary band: `conformal_p` within `[alpha/2, 2·alpha]` of the alarm budget on calibrated patterns, `delta_norm` within `[0.8, 1.2] × theta_norm` otherwise), a stability sweep over `perturbation_alphas` (calibrated patterns only, sample-free), the pattern's calibration contract (staleness), and `cross_pattern_profile` (cross-pattern consistency) into one verdict.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `primary_key` | string | required | Entity to assess |
 | `pattern_id` | string | required | Pattern holding the entity's geometry row |
-| `perturbation_alphas` | list[float] | `[0.005, 0.01, 0.05]` | FDR alphas swept for stability — entity is stable at alpha when its stored `conformal_p` (a direct, sample-free primary_key lookup) is `<= alpha` |
+| `perturbation_alphas` | list[float] | `[0.005, 0.01, 0.05]` | Alarm levels swept for stability on a calibrated pattern. At the pattern's own budget (`1 − anomaly_percentile/100`) the entity is stable when its stored `is_anomaly` is true; at any other alpha when its stored `conformal_p` (float32, a direct primary_key lookup) is `<= alpha` |
 
 **Returns:**
 
@@ -750,32 +764,33 @@ How sure can I be that this entity is (or is not) anomalous? Agent-correctness c
 | `primary_key` | Echoed entity id |
 | `pattern_id` | Echoed pattern id |
 | `is_anomalous` | Stored classification from geometry row |
-| `certainty_verdict` | `"high"` / `"moderate"` / `"low"` / `"contested"` — confidence in the classification, NOT in anomaly status (a confidently-normal entity also gets `"high"`) |
+| `certainty_verdict` | `"high"` / `"medium"` / `"low"` / `"contested"` — confidence in the classification, NOT in anomaly status (a confidently-normal entity also gets `"high"`) |
 | `certainty_score` | Float in `[0.0, 1.0]` — same signals as the verdict on a continuous scale |
-| `conformal_p` | Conformal p-value from `explain_anomaly` (or `null`) |
+| `conformal_p` | Conformal p-value from `explain_anomaly` (or `null`); calibrated patterns only, absent on a θ pattern |
 | `signed_confidence` | Signed LDA-aligned confidence from `explain_anomaly` (or `null` when `label_audit` is not enabled on the pattern) |
-| `stability_across_alphas` | `{alpha_str: bool}` — per-alpha `conformal_p <= alpha` (sample-free FDR-alpha stability) |
-| `reliability_flags` | `{single_dim_driven, near_data_boundary, calibration_stale}` — derived from `explain_anomaly.reliability_flags`, the `[0.8·θ, 1.2·θ]` band, and `sphere_overview.calibration_health` |
+| `stability_across_alphas` | `{alpha_str: bool \| null}` on a calibrated pattern (the sweep above); `null` for an alpha below the resolution floor `2/(n_ref+1)` (the smallest p a fitted member reaches) that the entity's own `conformal_p` does not reach — no entity can be flagged there, so the alpha is unresolved, not unstable (never the budget alpha); `null` on a pattern flagged by θ, which has no conformal decision to sweep — there the verdict leaves stability out and `near_data_boundary` (the θ band) is the fragility signal |
+| `reliability_flags` | `{single_dim_driven, near_data_boundary, calibration_stale}` — derived from `explain_anomaly.reliability_flags`, the boundary band (see Notes), and `calibration.status != "ok"` |
 | `cross_pattern_consistency` | `{n_other_patterns_anomalous, consistent_classification}` from `cross_pattern_profile`: the count of patterns other than `pattern_id` that also flag the entity, and `true` when at least one other pattern agrees with the focal classification (anomalous or normal) |
-| `rationale` | Human-readable summary of which signals drove the verdict |
+| `rationale` | Human-readable summary of the signals that held the verdict back (`Verdict 'medium' driven by: …`), followed by `Note: …` for a signal that does not move the verdict (cross-pattern disagreement only withholds the score bonus). Example: `"Verdict 'high': no check holds it back. Note: cross-pattern signals disagree on classification (0 of the other patterns flag it)."` |
 | `recommended_next_steps` | List of suggested follow-up tool calls |
-| `steps_status` | `{step_name: {ok: bool, error?: str}}` — per sub-composition success / failure, never null / missing |
+| `steps_status` | `{step_name: {ok: bool, error?: str}}` — per sub-composition success / failure, never null / missing (no `stability_sweep` step on a θ pattern) |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 
 **Verdict rule (deterministic):**
 
 If `is_anomalous == True`:
 - stable at every alpha of `perturbation_alphas` (`stability_count == len(perturbation_alphas)`) AND not `single_dim_driven` AND not `near_data_boundary` AND not `calibration_stale` → `"high"`
-- `stability_count == 0` (`conformal_p` above the loosest swept alpha — the calibrated p-value disagrees with the stored `is_anomaly`) OR (`single_dim_driven` AND `near_data_boundary`) → `"contested"`
-- stable at every alpha but held back from `"high"` by a flag → `"moderate"`
+- `stability_count == 0` (not stable at any swept alpha: every swept alpha is tighter than the budget and `conformal_p` exceeds them all) OR (`single_dim_driven` AND `near_data_boundary`) → `"contested"`
+- stable at every alpha but held back from `"high"` by a flag → `"medium"`
 - `stability_count == 1` (of several alphas) → `"low"`
-- else → `"moderate"`
+- else → `"medium"`
 
-`perturbation_alphas` must name at least one alpha (an empty list raises).
+Unresolved alphas (`null` in the sweep) are left out: `stability_count` and `len(perturbation_alphas)` count only resolved alphas, and `rationale` names the left-out alphas and the floor; when no alpha is resolved the rule reads as on a θ pattern. `perturbation_alphas` must name at least one alpha (an empty list raises). On a θ pattern there is no sweep and the rule reads as if stable at every alpha: the verdict comes from the flags alone.
 
 If `is_anomalous == False`:
 - not `near_data_boundary` AND not `calibration_stale` → `"high"`
 - `near_data_boundary` → `"low"`
-- else → `"moderate"`
+- else → `"medium"`
 
 **Notes:** `near_data_boundary` is `conformal_p` within `[alpha/2, 2·alpha]` of the alarm budget `alpha = 1 − anomaly_percentile/100` on a calibrated pattern; on other patterns it reuses the `[0.8·theta_norm, 1.2·theta_norm]` band that `find_anomalies(boundary_aware=True)` uses for stratified sampling. Sub-composition failures (e.g. cross-pattern profile unavailable on event patterns) surface in `steps_status` rather than aborting — the verdict degrades gracefully on partial information. Strict-JSON sanitised (`±inf` / `NaN` → `null`). Returns `{"error": ..., "primary_key": ..., "pattern_id": ...}` JSON when the entity is not found in the pattern's geometry.
 
@@ -805,6 +820,7 @@ Do my detectors agree on this entity, or is it a single-detector hit / mixed-sig
 | `population_rank` | The entity's rank in the full consensus sweep |
 | `interpretation` | What the classification means operationally |
 | `recommended_next_steps` | Routing per classification |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 
 **Notes:** Strict-JSON sanitised (`±inf` / `NaN` → `null`). Returns `{"error": ..., "primary_key": ..., "pattern_id": ...}` when the underlying sweep raises (e.g. fewer than 2 patterns on the entity line).
 
@@ -841,21 +857,21 @@ Agent-correctness composer over `compare_calibrations`. Adds a threshold judgmen
 
 ### `diverse_explanations`
 
-Agent-correctness composer over `find_diverse_explanations` with counterfactual validation forced ON. Adds a synthesis the raw tool does not: a `robustness_verdict` that reads each hypothesis's counterfactual result (override the hypothesis's dims to the population mean, check whether `delta_norm` drops below `theta_norm`) into one judgment. Escapes single-explanation tunnel vision — a multi-dim anomaly confirmed by several independent counterfactuals is robust; one that no counterfactual clears is fragile. For raw hypotheses without a synthesised verdict, or to opt out of validation, use `find_diverse_explanations`.
+Agent-correctness composer over `find_diverse_explanations` with counterfactual validation forced ON. Adds a synthesis the raw tool does not: a `robustness_verdict` that reads each hypothesis's counterfactual result (override the hypothesis's dims to the population mean — the reference median on a calibrated pattern — and check whether the stored verdict clears) into one judgment. Escapes single-explanation tunnel vision — a multi-dim anomaly confirmed by several independent counterfactuals is robust; one that no counterfactual clears is fragile. For raw hypotheses without a synthesised verdict, or to opt out of validation, use `find_diverse_explanations`.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `primary_key` | string | required | Anomalous entity to explain |
 | `pattern_id` | string | required | Pattern whose geometry holds the entity row |
 | `k` | int | `3` | Number of diverse hypotheses requested |
-| `min_contribution_pct` | float | `0.10` | Per-hypothesis joint-share floor in `[0, 1]`; hypotheses below it are dropped |
+| `min_contribution_share` | float | `0.10` | Per-hypothesis joint-share floor as a fraction in `[0, 1]` (`joint_contribution_pct` reports percent 0-100); hypotheses below it are dropped |
 
 **Returns:**
 
 | Field | Description |
 |-------|-------------|
 | `primary_key` / `pattern_id` | Echoed identifiers |
-| `delta_norm` / `theta_norm` | Entity magnitude vs anomaly threshold |
+| `delta_norm` / `theta_norm` | Entity magnitude vs anomaly threshold; `theta_norm` on θ patterns only |
 | `k_requested` | Requested hypothesis count |
 | `n_hypotheses_returned` | Hypotheses that cleared the contribution floor |
 | `n_validated` | Hypotheses whose counterfactual cleared the anomaly flag |
@@ -865,6 +881,7 @@ Agent-correctness composer over `find_diverse_explanations` with counterfactual 
 | `degraded_reason` | `null` / `"insufficient_diverse_mass"` / `"capped_to_dim_count"` / `"diversity_unavailable_top1_only"` |
 | `interpretation` | What the robustness verdict means |
 | `recommended_next_steps` | Routing per verdict |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 
 **Notes:** Strict-JSON sanitised (`±inf` / `NaN` → `null`). Returns `{"error": ..., "primary_key": ...}` on invalid input.
 
@@ -872,7 +889,7 @@ Agent-correctness composer over `find_diverse_explanations` with counterfactual 
 
 ### `theta_sensitivity_report`
 
-Agent-correctness composer over `theta_sensitivity`. Adds a threshold judgment the raw tool does not: a `recalibration_safety` verdict derived from the stable-band / cliff structure of the per-percentile theta sweep. Answers "if I nudge `anomaly_percentile`, does the threshold scale smoothly or fall off a cliff?" directly. For the raw per-percentile sweep + band + cliff lists, use `theta_sensitivity`.
+Agent-correctness composer over `theta_sensitivity`. Adds a threshold judgment the raw tool does not: a `recalibration_safety` verdict derived from the stable-band / cliff structure of the per-percentile theta sweep. Answers "if I nudge `anomaly_percentile`, does the threshold scale smoothly or fall off a cliff?" directly. For the raw per-percentile sweep + band + cliff lists, use `theta_sensitivity`. Theta patterns only: on a calibrated pattern (non-empty `score_dims`), which flags by `conformal_p` against the alarm budget, the call returns `{"error": ..., "pattern_id": ...}` pointing to `anomaly_percentile` (the alarm budget) and `assess_anomaly_certainty` - a θ sweep there would only compete with the stored verdict.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -892,6 +909,7 @@ Agent-correctness composer over `theta_sensitivity`. Adds a threshold judgment t
 | `cliffs` | `[{from, to, ratio}]` cliff boundaries |
 | `theta_sensitivity` | Per-percentile sweep (`p90 .. p99`) |
 | `interpretation` | What the safety verdict means |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 | `recommended_next_steps` | Routing per verdict |
 
 **Notes:** Strict-JSON sanitised (`±inf` / `NaN` → `null`). Returns `{"error": ..., "pattern_id": ...}` when the epoch predates the `theta_sensitivity` field (needs a rebuild) or no epochs exist on disk.
@@ -920,14 +938,15 @@ Multi-hop root-cause DAG for an anomalous entity. Composes `explain_anomaly` (to
 | Field | Description |
 |-------|-------------|
 | `root` | Nested tree dict: `{entity_key, role, severity, evidence, children}` |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` of `pattern_id` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 | `summary` | One-line natural-language summary of the trace |
 | `hop_count` | Number of nodes expanded |
 | `branches_explored` | Total branches that yielded evidence |
 | `truncated` | `true` iff at least one candidate was dropped because of `max_branches` OR the `max_total_nodes` cap was hit |
 
-**Severity scale (unified across all nodes):** `"normal"` < `"low"` < `"moderate"` < `"high"` < `"critical"` < `"extreme"`.
+**Severity scale:** every node uses the one verdict scale, `"normal"` < `"low"` < `"medium"` < `"high"` < `"extreme"`; the root node's severity is `explain_anomaly`'s.
 
-**Contagion grading:** score < `contagion_min_threshold` → no branch, else `"low"` (≥ threshold), `"moderate"` (≥ 0.25), `"high"` (≥ 0.50), `"critical"` (≥ 0.75).
+**Contagion grading:** score < `contagion_min_threshold` → no branch, else `"low"` (≥ threshold), `"medium"` (≥ 0.25), `"high"` (≥ 0.50), `"extreme"` (≥ 0.75).
 
 **Role values:** `"root"`, `"edge_counterparty"`, `"hub"`, `"neighbor_contamination"`.
 
@@ -947,7 +966,7 @@ Checks anomaly status for a batch of entity keys.
 | `pattern_id` | string | required | Pattern |
 | `line_id` | string | `null` | Entity line — optional, used for geometry resolution |
 
-**Returns:** `results[]` — one entry per key with `is_anomaly`, `score_rank_pct`.
+**Returns:** `results[]` — one entry per key with `is_anomaly` (the stored flag), `score_rank_pct`; `anomalous_count`, `recall_if_all_bad`, `missing_keys`, `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -964,10 +983,10 @@ Which accounts behave most like this one? Finds the top-N entities nearest to a 
 | `top_n` | int | `5` | Number of results (silent hard cap: 50) |
 | `filter_expr` | string | `null` | Lance SQL predicate to pre-filter candidates |
 | `missing_edge_to` | string | `null` | Keep only similar entities with NO edge to this line |
-| `dim_mask` | list[string] | `null` | Compute distance only on named dimensions (from `pattern.dim_labels`). Focuses similarity on specific aspects of geometry. |
+| `dim_mask` | list[string] | `null` | Compute distance only on named dimensions (from `pattern.dim_labels`; a derived dimension's `_d_` form is accepted too). Focuses similarity on specific aspects of geometry. |
 | `metric` | string | `"L2"` | `"L2"` (Euclidean, default) or `"cosine"` (1 - cos_sim — shape similarity ignoring magnitude) |
 
-**Returns:** `reference` (the queried entity's metadata), `similar[]` with `primary_key`, `distance` and `is_anomaly` (stored anomaly flag for each neighbour), the neighbours' `properties` table, plus top-level `neighbor_anomaly_count` and `neighbor_anomaly_rate` (share of returned neighbours with `is_anomaly=true`; both fields are omitted when no neighbours were returned). When >50% of results have `distance=0` (inactive entities), response includes `degenerate_warning` and `population_diversity_note` — ANN search is unreliable on patterns with high `inactive_ratio`.
+**Returns:** `reference` (the queried entity's metadata), `similar[]` with `primary_key`, `distance` and `is_anomaly` (stored anomaly flag for each neighbour), the neighbours' `properties` table, plus top-level `neighbor_anomaly_count` and `neighbor_anomaly_rate` (share of returned neighbours with `is_anomaly=true`; both fields are omitted when no neighbours were returned), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)). When >50% of results have `distance=0` (inactive entities), response includes `degenerate_warning` and `population_diversity_note` — ANN search is unreliable on patterns with high `inactive_ratio`.
 
 ---
 
@@ -982,7 +1001,7 @@ Measures geometric distance between two entities.
 | `pattern_id` | string | required | Pattern |
 | `mode` | string | `"intraclass"` | `"intraclass"` = Euclidean delta distance; `"temporal"` = DTW over slice sequences |
 
-**Returns:** `key_a`, `key_b`, `distance`, `interpretation`, plus polygon details (intraclass) or slice counts (temporal); both entities' properties in one table `properties` = `{columns: [primary_key, …], rows}` (compact format keeps text columns, dropped names in `omitted`).
+**Returns:** `key_a`, `key_b`, `distance`, `interpretation`, plus polygon details (intraclass) or slice counts (temporal); both entities' properties in one table `properties` = `{columns: [primary_key, …], rows}` (compact format keeps text columns, dropped names in `omitted`), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -1017,9 +1036,11 @@ Calibration-quality diagnostic for one pattern: per-percentile sweep of the anom
 | `pattern_id` | string | required | Which pattern to inspect |
 | `version` | int | `null` | Calibration epoch. `null` resolves to latest epoch on disk |
 
+Theta patterns only: on a calibrated pattern (non-empty `score_dims`), which flags by `conformal_p` against the alarm budget, the call returns `{"error": ..., "pattern_id": ...}` pointing to `anomaly_percentile` (the alarm budget) and `assess_anomaly_certainty` - a θ sweep there would only compete with the stored verdict. The response also carries `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
+
 **Returns:** JSON-encoded `ThetaSensitivityReport` with `pattern_id`, `calibration_epoch`, `population_size`, `theta_sensitivity` (dict keyed `p90 .. p99`, each carrying `theta_mean`, `theta_std`, `anomaly_count_mean`, `anomaly_count_std`, `anomaly_rate`), `stable_band` (`{from, to, length}` — longest contiguous run of percentiles whose adjacent-pair `theta_mean` ratio stays below 1.30; `length` is the number of percentiles inclusive, `from`/`to` are `null` when no smooth transition exists), `cliffs[]` (`{from, to, ratio}` for every adjacent-pair whose `theta_mean` ratio is at or above 1.50, ordered by percentile boundary), `n_cliffs`, and `stable_band_length` convenience copy. Note: ratios are computed on `theta_mean` (distribution shape signal), not on `anomaly_count_mean` (which is mechanically determined by percentile arithmetic and identical across all distributions).
 
-The `theta_std` and `anomaly_count_std` fields are `0.0` when the calibration epoch was populated via the cheap build-time path (default) — bootstrap CI estimation is opt-in and not currently exposed via this tool.
+The `theta_std` and `anomaly_count_std` fields are `null` when the calibration epoch was populated via the cheap build-time path (default: no bootstrap ran, so the spread was never computed) — bootstrap CI estimation is opt-in and not currently exposed via this tool.
 
 **Errors:**
 - `ValueError` when the calibration epoch lacks the `theta_sensitivity` field (pre-T2 spheres need a rebuild) or when no calibration epochs exist on disk for the pattern.
@@ -1056,7 +1077,7 @@ Per-entity intrinsic vs extrinsic decomposition of geometric drift between two t
 
 ### `find_calibration_influencers`
 
-Detect entities with high influence on the population-relative coordinate system. Classifies into a 4-cell influence × anomaly matrix (hidden / distorter / standard_anomaly / normal). Includes cascading reclassification (`cascading_flip_count` per entry).
+Detect entities with high influence on the population-relative coordinate system. Classifies into a 4-cell influence × anomaly matrix (hidden / distorter / standard_anomaly / normal). Includes cascading reclassification (`cascading_flip_count` per entry). Errors on calibrated patterns and on patterns that flag each row against its own group's or mixture component's θ (`group_by_property` on a θ pattern, `gmm_n_components`): the population leave-one-out cannot reproduce their verdicts.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -1218,7 +1239,7 @@ Finds shared alive edges between two entities in a pattern.
 | `key_b` | string | required | Second entity key |
 | `pattern_id` | string | required | Pattern |
 
-**Returns:** `common_count`, `common_relations[]` (shared entity edges: `{line_id, point_key, …that entity's properties}`), `common_dim_lines[]` (shared continuous-mode dimension lines, which carry no entity key — `common_count` counts both), `edges_a` / `edges_b`, `interpretation`, and both entities' properties in one table `properties` = `{columns: [primary_key, …], rows}`.
+**Returns:** `common_count`, `common_relations[]` (shared entity edges: `{line_id, point_key, …that entity's properties}`), `common_dim_lines[]` (dimensions shared in continuous mode, by dimension name as in `dim_labels`; they carry no entity key — `common_count` counts both), `edges_a` / `edges_b`, `interpretation`, and both entities' properties in one table `properties` = `{columns: [primary_key, …], rows}`.
 
 ---
 
@@ -1336,7 +1357,7 @@ Compares two entity groups by computing per-dimension Cohen's d effect sizes. An
 | `{"alias": "id", "side": "in"}` | Alias inside/outside | Cutting-plane segment |
 | `{"edge": {"line_id": "l", "key": "K"}}` | Edge-linked | All events referencing entity K on line l — preferred for entity-based splits |
 
-**Returns:** `group_a_spec` (and `group_b_spec` when given), `dimensions[]` sorted by `|effect_size|` desc — each with `dim_label`, `effect_size`, `diff`. Also `dead_dimensions[]` — dim indices with near-zero variance (exclude from interpretation).
+**Returns:** `group_a_spec` (and `group_b_spec` when given), `dimensions[]` sorted by `|effect_size|` desc — each with `dim_label`, `effect_size`, `diff`. Also `dead_dimensions[]` — labels of dims whose values do not vary across the population (the `dead_dim` rule of `sphere_overview`; exclude from interpretation).
 
 **Reading results:** `diff > 0` = group_a has higher mean. `|effect_size| > 2` = large separation. `effect_size ≈ 0` on a `required=true` relation is expected (all entities share that value).
 
@@ -1370,7 +1391,7 @@ Reveals how entity groups are distributed in delta-space.
 | `inter_centroid_distances` | Pairwise L2 between the returned group centroids — low = structurally similar groups |
 | `structural_outlier` | Group with highest `distance_to_global` |
 | `centroid_drift` | Per group, anchor patterns, when sampled members have ≥3 temporal slices: `{direction: {dim: value}, magnitude, reliability}` — the mean next-step change of the members' deltas. `direction` names only the dims temporal slices carry (the leading structural dims; edge-derived dims are absent); `reliability` is `medium` with ≥3 contributing members, else `low` |
-| `dead_dimensions[]` | Dim indices with near-zero variance — exclude from interpretation |
+| `dead_dimensions[]` | Labels of dims whose values do not vary across the population (the `dead_dim` rule of `sphere_overview`) — exclude from interpretation |
 | `groups_truncated_warning` | Present only when group cardinality exceeded `max_groups` — string explaining the truncation, paired with `n_groups_total` / `n_groups_returned`. Re-run with a lower-cardinality grouping property or raise `max_groups`. |
 
 **Continuous-mode patterns:** Standard edge-based grouping is unavailable when `edge_max` is set. Use `group_by_property` to group by entity property values instead.
@@ -1389,7 +1410,7 @@ Discovers intrinsic geometric archetypes via k-means++ (π8). No external groupi
 | `sample_size` | int | `null` | Subsample N entities before clustering. Recommended for N > 100K. |
 | `summary` | bool | `null` | `null` follows the session response format (compact: numeric member-property columns omitted, listed in `omitted`). `true`: drop `centroid_delta` and the `properties` table, keep cluster scalars and member keys. `false`: everything. |
 
-**Returns:** `clusters[]` each with `cluster_id`, `size`, `anomaly_rate`, `centroid_delta` (`{dim: value}`), `delta_norm_mean`, `delta_norm_std`, `representative_key`, `members[]` (entity keys, representative first); top-level `properties` (`{columns: ["key", …], rows: [[key, …], …]}`, one row per member with known properties) and `dead_dimensions[]`.
+**Returns:** `clusters[]` each with `cluster_id`, `size`, `anomaly_rate`, `centroid_delta` (`{dim: value}`), `delta_norm_mean`, `delta_norm_std`, `representative_key`, `members[]` (entity keys, representative first); top-level `properties` (`{columns: ["key", …], rows: [[key, …], …]}`, one row per member with known properties) `dead_dimensions[]` (labels of dims whose values do not vary across the population — the `dead_dim` rule of `sphere_overview`) and `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -1405,7 +1426,7 @@ Finds entities nearest to a geometric cutting plane defined on an alias (π6).
 | `top_n` | int | `10` | Number of results |
 | `select` | string | `"top_norm"` | `"top_norm"` ranks by boundary distance ascending. `"diverse"` applies submodular facility location to pick the K most geometrically diverse representatives — each result includes a `representativeness` count. |
 
-**Returns per entity:** `primary_key`, `signed_distance` (>0 = inside, <0 = outside, ≈0 = at boundary), `is_in_segment`, `delta_norm`, `score_rank_pct`, `is_anomaly` (and `representativeness` with `select="diverse"`).
+**Returns per entity:** `primary_key`, `signed_distance` (>0 = inside, <0 = outside, ≈0 = at boundary), `is_in_segment`, `delta_norm`, `score_rank_pct`, `is_anomaly` (and `representativeness` with `select="diverse"`). Top level: `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 **Note:** Cutting planes operate on z-scored delta vectors, not raw shape values.
 
@@ -2132,7 +2153,7 @@ One-call entity investigation orchestrator — entity-side analog of `investigat
 | `top_n_chains` | int | `3` | Chain membership cap |
 | `top_n_edges` | int | `5` | Per-edge counterfactual cap (when included) |
 
-**Returns:** structured dict with one block per included step plus `primary_key`, `pattern_id`, `line_id`, `steps_status` (mapping step name to `{ok, error}` — partial failures surface here without aborting the call), and `elapsed_ms`. When `include_reliability_flags=true`, the response carries a top-level `reliability_flags` block matching the dict surfaced by `find_anomalies` polygons; the `explain_anomaly` block (when included) does not repeat those flags, the entity's `primary_key` / `pattern_id`, or dimensions with a zero share.
+**Returns:** structured dict with one block per included step plus `primary_key`, `pattern_id`, `line_id`, `steps_status` (mapping step name to `{ok, error}` — partial failures surface here without aborting the call), and `elapsed_ms`. When `include_reliability_flags=true`, the response carries a top-level `reliability_flags` block matching the dict surfaced by `find_anomalies` polygons; the `explain_anomaly` block (when included) does not repeat those flags, the entity's `primary_key` / `pattern_id`, or dimensions with a zero share. With `explain_anomaly` included, `root_cause.root` carries no `severity`: `explain_anomaly.severity` already states the entity's verdict, and the root node would only repeat it. Also `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)); with `explain_anomaly` included on a `score_per_group` pattern, its `scope` and `n_ref` name the reference this entity was scored against.
 
 ---
 
@@ -2170,9 +2191,9 @@ What-if dimension override for one entity. Reconstructs the entity's stored shap
 | `set_dimension` | object `{dim_label: float}` | required | One or more dim_labels (as listed in `pattern.dim_labels`) mapped to the hypothetical raw-shape-vector value to substitute |
 | `top_n` | int | `5` | Cap on `top_witness_dims_after` (`top_dimensions_after` on a calibrated pattern) entries |
 
-**Returns:** `primary_key`, `pattern_id`, `set_dimension` (echo of the input), `delta_norm_before`, `delta_norm_after`, `delta_norm_pct_change` (may be `null` when `delta_norm_before` is 0), `is_anomaly_before`, `is_anomaly_after`, `is_anomaly_change`, `top_witness_dims_after` (list of `{dim_label, dim_index, contribution_pct, delta}` ranked by attribution after the override), `dimensions_overridden` (list of `{dim_label, dim_index, old_value, new_value, old_delta, new_delta}` for every dim the override touched). Non-finite floats sanitised to `null` on the wire. Invalid input (unknown entity, unknown pattern, dim_label not in `pattern.dim_labels`) returned as `{"error": ..., "primary_key": ...}` JSON.
+**Returns:** `primary_key`, `pattern_id`, `set_dimension` (echo of the input), `delta_norm_before`, `delta_norm_after`, `delta_norm_pct_change` (may be `null` when `delta_norm_before` is 0), `is_anomaly_before`, `is_anomaly_after`, `is_anomaly_change`, `top_witness_dims_after` (`{dim, delta, pct_of_total}` after the override, largest share of `delta_norm²` first, dimensions with at least 5 % of it), `dimensions_overridden` (list of `{dim_label, dim_index, old_value, new_value, old_delta, new_delta}` for every dim the override touched), `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)). Non-finite floats sanitised to `null` on the wire. Invalid input (unknown entity, unknown pattern, dim_label not in `pattern.dim_labels`) returned as `{"error": ..., "primary_key": ...}` JSON.
 
-On a calibrated pattern the override values are natural (raw property) values of score dimensions — a `_d_`-prefixed dim label names the same dimension, and a dimension outside `score_dims` returns an error listing them. They are rescored on the `mahal` axis against the stored reference; the other axes keep their stored ranks. The response is then one unit system: `is_anomaly_before/after/change`, `anomaly_score_before/after`, `conformal_p_before/after`, `held_axes` (axes whose stored rank was kept), `top_dimensions_after` (`{dim, z, bits}`, the evidence split `explain_anomaly` reports) and `dimensions_overridden` (`{dim, old_value, new_value, old_z, new_z}`, natural values); no shape-space `delta_norm_*` or `top_witness_dims_after` fields.
+On a calibrated pattern the override values are natural (raw property) values of score dimensions — a dimension is named by its bare name (its `_d_`-prefixed form is accepted too), and a dimension outside `score_dims` returns an error listing them. They are rescored on the `mahal` axis against the stored reference; the other axes keep their stored ranks. The response is then one unit system: `is_anomaly_before/after/change`, `anomaly_score_before/after`, `conformal_p_before/after`, `held_axes` (axes whose stored rank was kept), `top_dimensions_after` (`{dim, z, bits, pct_of_total}`, the evidence split `explain_anomaly` reports) and `dimensions_overridden` (`{dim, old_value, new_value, old_z, new_z}`, natural values); no shape-space `delta_norm_*` or `top_witness_dims_after` fields.
 
 **Units:** `set_dimension` values are raw shape-vector units — post-edge-normalisation for `relations` dims, raw aggregation output for `edge_dim_aggregations` dims. Call `explain_anomaly` first to identify candidate dim_labels and see the entity's current per-dim shape values.
 
@@ -2256,7 +2277,7 @@ Dives into an entity's temporal history and sets navigator position to Solid (π
 | `timestamp` | string | `null` | ISO-8601 upper bound — only slices at or before this time are returned |
 | `counterfactual_frozen_population` | bool | `false` | When `true`, each returned slice gains an additional `delta_norm_frozen_pop` field — the per-slice L2 norm recomputed against the FIRST slice's raw shape as the entity-relative reference (sigma stays at the current pattern's diagonal). Answers "is this entity moving, or is the population drifting around a stationary entity?" — a stationary entity yields `delta_norm_frozen_pop = 0` across all slices. Default `false` keeps the existing response shape. |
 
-**Returns:** `slices[]`, `num_slices`, `base_polygon`, `forecast` (same fields as `get_solid` when ≥3 slices), `stale_forecast_warning`, `base_polygon_note` (when temporal slices exist: `base_polygon` is the current state, `slices` the history), `reputation` (`{value: Bayesian posterior 0–1, anomaly_tenure: longest consecutive anomalous streak}`), `trajectory_shape` (one of `arch` / `V` / `linear` / `flat`, emitted when the solid has ≥3 slices). The shape is computed locally from the entity's own `delta_norm_snapshot` series: `arch` when the series rises then falls (interior maximum), `V` when it falls then rises (interior minimum), `linear` when monotone within `1e-9` tolerance, and `flat` when the range is under 10% of the mean.
+**Returns:** `slices[]`, `num_slices`, `base_polygon`, `theta_norm`, `inactive_slice_indices` (as `get_solid`), `forecast` (same fields as `get_solid`, from ≥3 active slices), `stale_forecast_warning`, `base_polygon_note` (when temporal slices exist: `base_polygon` is the current state, `slices` the history), `reputation` (`{value: Bayesian posterior 0–1, anomaly_tenure: longest consecutive anomalous streak}`), `trajectory_shape` (one of `arch` / `V` / `linear` / `flat`, emitted when the solid has ≥3 active slices). The shape is computed locally from the entity's own `delta_norm_snapshot` series over its active slices: `arch` when the series rises then falls (interior maximum), `V` when it falls then rises (interior minimum), `linear` when monotone within `1e-9` tolerance, and `flat` when the range is under 10% of the mean.
 
 **get_solid vs dive_solid:**
 - `get_solid` reads temporal data without changing navigator position
@@ -2274,35 +2295,44 @@ Finds entities with the highest temporal drift — geometric velocity over recor
 | `top_n` | int | `10` | Max results (hard cap: 50). `capped_warning` when reduced. |
 | `filters` | dict | `null` | Time window: `{"timestamp_from": "2024-01-01", "timestamp_to": "2025-01-01"}`. Partition pruning is automatic. Without filters: scans all history. |
 | `sample_size` | int | `null` | Subsample N entities before scanning. Recommended for large populations. |
-| `forecast_horizon` | int | `null` | When set, each result includes `drift_forecast` with predicted displacement and anomaly status at `t + horizon`. Requires ≥3 slices. |
-| `rank_by_dimension` | string | `null` | When set, re-rank by the absolute change on this specific dimension name instead of overall displacement. Use dimension display names or line IDs from the pattern relations. |
+| `forecast_horizon` | int | `null` | When set, each result includes `drift_forecast` with the predicted slice `delta_norm` at `t + horizon`. Requires ≥3 active slices. |
+| `rank_by_dimension` | string | `null` | When set, re-rank by the absolute change on this specific dimension name instead of overall displacement. Use a key of `dimension_diffs` (the relation's dimension label), its line ID or its display name. A dimension listed in `untracked_dims` is refused. |
 | `select` | string | `"top_norm"` | `"top_norm"` ranks by displacement descending. `"diverse"` applies submodular facility location to pick the K most geometrically diverse representatives — each result includes a `representativeness` count. |
 
 **Returns per entity:**
 
 | Field | Description |
 |-------|-------------|
-| `displacement` | Net shift: `‖delta_last − delta_first‖` (ranking metric) |
-| `displacement_current` | `‖base_polygon.delta − delta_first‖` — distinguishes "drifted and stayed" from "drifted and recovered" |
-| `path_length` | Total distance traveled: `Σ ‖delta[i+1] − delta[i]‖` |
+| `displacement` | Net shift: `‖late − early‖` (ranking metric), where `early` / `late` are the mean slice deltas of the first / last third of the active windows (at least one window each) |
+| `path_length` | Total distance traveled: `Σ ‖delta[i+1] − delta[i]‖` over the active windows |
 | `ratio` | `displacement / path_length` — 1.0 = straight drift, ~0 = oscillation |
-| `gradient_alignment` | float in `[-1, 1]` — radially-inward component of the drift vector. `+1` = entity moving toward the null centre (normalising), `-1` = moving away (deteriorating), `0` = tangential (constant radius). Computed over structural dimensions only. |
-| `drift_direction` | `"normalizing"` (gradient_alignment > +0.3) / `"deteriorating"` (< -0.3) / `"neutral"` (otherwise). |
-| `dimension_diffs` | Per-dimension breakdown of `displacement` |
-| `dimension_diffs_current` | Per-dimension breakdown of `displacement_current` |
-| `num_slices` | Number of active temporal slices used (min 2) |
+| `gradient_alignment` | float in `[-1, 1]` — radially-inward component of the drift vector relative to the `early` endpoint. `+1` = entity moving toward the null centre (normalising), `-1` = moving away (deteriorating), `0` = tangential (constant radius). |
+| `drift_direction` | `"normalizing"` (gradient_alignment > +0.3 and the entity ends closer to the centre) / `"deteriorating"` (< -0.3, or aimed inward but passing the centre and ending further out) / `"neutral"` (otherwise). |
+| `dimension_diffs` | Per-dimension breakdown of `displacement` (`late − early`), tracked dimensions only |
+| `saturated_dims` | Dimensions whose `early` or `late` endpoint sits at the slice scale ceiling: the reported change there is a lower bound |
+| `num_slices` | Number of active temporal slices used (min 2; an opening window is not counted, see below) |
 | `num_inactive_slices` | Windows without events, left out of the trajectory |
-| `first_timestamp` / `last_timestamp` | First and last active window |
-| `delta_norm_first` / `delta_norm_last` | Anomaly signal at start and end of recorded history |
-| `reputation` | `{value: Bayesian posterior, anomaly_tenure}` |
+| `first_timestamp` / `last_timestamp` | First and last active window used |
+| `delta_norm_first` / `delta_norm_last` | Norm of the `early` / `late` endpoint |
+| `tac` | Temporal anomaly consistency in `[0, 1]` (≥3 active windows): 1 = steady slice norm, lower = volatile |
+| `reputation` / `anomaly_tenure` | Patterns without the calibrated score only: Bayesian posterior of being anomalous and the longest consecutive anomalous streak, by theta over the slices |
 | `intrinsic_displacement` | L2 norm of the entity-driven (σ_v1-normalised) component of drift between the oldest retained and current calibration epoch. `null` when storage backend lacks multi-epoch retention, sphere has `<2` retained epochs, schema_hash mismatch, or `<2` slices for this entity. |
 | `extrinsic_displacement` | L2 norm of the population-recalibration-driven (residual) component. Same null rules. |
 | `intrinsic_fraction` | Sum-of-squares ratio `‖I‖² / (‖I‖² + ‖E‖²)` bounded `[0, 1]`. Same null rules. Use `decompose_drift` for the full per-dimension breakdown. |
-| `drift_forecast` | (when `forecast_horizon` set) `{predicted_delta_norm, forecast_is_anomaly, current_is_anomaly, reliability, horizon}` |
+| `drift_forecast` | (when `forecast_horizon` set) `{predicted_delta_norm, time_to_boundary, reliability}`, plus `stale_warning` when the entity's last active window starts more than 180 days before the population's latest data (the recorded time of the last event; on older spheres the end of the latest window); extrapolated from the entity's active windows, a partial last window left out as in `get_solid`; `time_to_boundary` is the steps until the trajectory crosses an alias boundary of the pattern (`null` when none) |
 
-Entity properties are in the top-level `properties` table keyed by `primary_key`. `filters` and `forecast_horizon` are echoed only when set.
+Top-level `untracked_dims` lists the dimensions the temporal slices hold constant over time (static columns broadcast into every window, inter-event-time and graph-algorithm dimensions). They are left out of every norm and every per-dimension field above. Entity properties are in the top-level `properties` table keyed by `primary_key`. `filters` and `forecast_horizon` are echoed only when set.
+
+**Slice scale.** A slice holds the entity's per-window values, clipped to the build-time scale — not its whole-history polygon — so drift compares windows with windows; it is not comparable with `delta_norm` of the current polygon.
 
 **Inactive windows.** A window in which the entity had no events (every time-varying dimension at zero) is not a position in behaviour space, so it is left out of the trajectory, the endpoints and the forecast. An entity with fewer than two active windows is not a drift candidate and does not appear: absent is not the same as stable — a busy-then-silent entity is `find_anomalies` material.
+
+**Partial windows at either end.** Two windows can cover only part of their span, and a partial window holds a partial count that would bend the endpoint it falls in:
+
+- **Opening window** (left-censored): when silent windows of the scanned period come before an entity's first active window, the entity first appeared inside that window. A first window at the start of the scanned period is kept.
+- **Closing window** (right-censored): the last window of the data usually runs past the last event the sphere was built from, recorded at build as `temporal_data_end`. When an entity's last active window ends after that time, only part of it has data.
+
+Each is left out of the drift metrics — endpoints, `path_length`, `tac`, `num_slices` and `first_timestamp` / `last_timestamp` — when at least two active windows remain; the opening rule runs first, so an entity with three active windows that is partial at both ends loses only the opening one, and an entity with two keeps both. Read `num_slices` as the windows the drift was measured over, and `first_timestamp` / `last_timestamp` as the starts of the first and last of them: on an entity active to the end of the data, `last_timestamp` is then the window before the last one. The activity rule itself is the one `get_solid` / `dive_solid` use, so the opening window is still an active slice there, in `drift_forecast` and in the `find_drifting_similar` trajectory vectors. The partial closing window also stays a slice in `get_solid` / `dive_solid` and in the `find_drifting_similar` trajectory vectors (built from every stored window); only the drift metrics and the forecasts (`drift_forecast`, the `get_solid` / `dive_solid` `forecast`) leave it out, and `slice_window_days` shrinks with `last_timestamp`. Spheres built before the data end was recorded keep the closing window.
 
 ---
 
@@ -2310,7 +2340,7 @@ Entity properties are in the top-level `properties` table keyed by `primary_key`
 
 Finds entities with similar temporal change trajectory as a reference entity (π10). Uses ANN over trajectory summary vectors.
 
-**Trajectory vector** = `concat([mean(active_deltas), std(active_deltas)])` over the entity's active windows (the same rule as `find_drifting_entities`: a window with no events is left out) — captures both direction and volatility. An entity with fewer than two active windows has no trajectory vector and is not a candidate; querying one returns an insufficient-history warning.
+**Trajectory vector** = `concat([mean(active_deltas), std(active_deltas)])` over the entity's active windows (the same activity rule as `find_drifting_entities`: a window with no events is left out; unlike its drift metrics, the trajectory keeps an entity's opening window) — captures both direction and volatility. An entity with fewer than two active windows has no trajectory vector and is not a candidate; querying one returns an insufficient-history warning.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -2336,7 +2366,7 @@ Compares population centroid between two time windows (π11).
 | `window_b_from` | string | required | ISO-8601 start of second window |
 | `window_b_to` | string | required | ISO-8601 end of second window |
 
-**Returns:** `centroid_shift`, `top_changed_dimensions[]` (top 5), `window_a` / `window_b` (`{from, to, entry_count}`), `interpretation`.
+**Returns:** `centroid_shift`, `top_changed_dimensions[]` (top 5), `window_a` / `window_b` (`{from, to, entry_count}`; `entry_count` counts temporal snapshots, one per active entity per slice window overlapping the range, so an entity active in three windows counts three times and the count can exceed the population; it weights each slice's centroid, and a small count means a centroid estimated from few snapshots), `interpretation`, `untracked_dims` (dimensions the temporal slices hold constant, as in `find_drifting_entities`; left out of `centroid_shift` and `top_changed_dimensions`).
 
 ---
 
@@ -2351,7 +2381,7 @@ Detects when population geometry shifted significantly — changepoint detection
 | `timestamp_to` | string | `null` | ISO-8601 scan end |
 | `n_regimes` | int | `3` | Number of regimes to detect |
 
-**Returns:** `results[]` of changepoints (`{timestamp, magnitude, top_changed_dimensions[], description, near_data_boundary}`); a single `{warning}` entry when the data cannot support detection.
+**Returns:** `results[]` of changepoints (`{timestamp, magnitude, top_changed_dimensions[], description, near_data_boundary}`); a single `{warning}` entry when the data cannot support detection. Top-level `untracked_dims` lists the dimensions the temporal slices hold constant; they are left out of `magnitude` and `top_changed_dimensions`.
 
 ---
 
@@ -2373,7 +2403,8 @@ Gathers anomaly signals from all patterns an entity participates in — one call
 | `source_count` | Number of patterns flagging anomaly. ≥2 = multi-source risk signal (reduces FP rate). |
 | `risk_score` | Weighted anomaly density across patterns (continuous 0.0–N). Each pattern contributes `anomalous_count / related_count`. |
 | `connected_risk` | Mean `score_rank_pct` of anomalous counterparties (0–100). `null` when no composite pattern signal. |
-| `signals{}` | Per-pattern signals: `{pattern_id: {type, is_anomaly, delta_norm, ...}}`. Types: `direct`, `composite`, `chain`. |
+| `signals{}` | Per-pattern signals: `{pattern_id: {type, is_anomaly, delta_norm, ...}}`; a `direct` signal of a calibrated pattern also carries `conformal_p` (none on a pattern flagged by θ). Types: `direct`, `composite`, `chain`. |
+| `calibration` | `{pattern_id: {status, guarantee, scope, n_ref, calibrated_at}}` — once for each pattern whose signal carries `is_anomaly` (see [Calibration contract](#hypertopos-mcp--tool-reference)) |
 
 **Signal types:**
 - `direct` — entity is directly in the pattern: has `is_anomaly`, `delta_norm`
@@ -2391,7 +2422,7 @@ Combines conformal p-values across all patterns via the Wilson harmonic-mean p-v
 | `primary_key` | string | required | Entity key |
 | `line_id` | string | `null` | Entity line — when omitted, auto-resolved from all patterns |
 
-**Returns:** `combined_p` (low = anomalous across multiple patterns), `n_patterns`, `per_pattern{}`, and `reliability_flags` for the home polygon when the kwarg is true and a direct pattern exists. Fisher-era `chi2` and `df` fields are not surfaced — HMP has no chi-squared statistic.
+**Returns:** `combined_p` (low = anomalous across multiple patterns; `null` when no calibrated pattern has a p-value), `n_patterns` (calibrated patterns combined), `per_pattern{}` (`{conformal_p, is_anomaly, delta_norm}` per calibrated pattern; a pattern flagged by θ has no p-value and is listed as `{is_anomaly, delta_norm, excluded: "flagged_by_theta"}`, left out of `combined_p`), and `reliability_flags` for the home polygon when the kwarg is true and a direct pattern exists. Fisher-era `chi2` and `df` fields are not surfaced — HMP has no chi-squared statistic. `calibration`: `{pattern_id: {status, guarantee, scope, n_ref, calibrated_at}}` for each pattern in `per_pattern` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -2404,7 +2435,7 @@ Runs `composite_risk` for a batch of entity keys.
 | `primary_keys` | list[string] | required | Entity keys |
 | `line_id` | string | `null` | Entity line — when omitted, auto-resolved from all patterns |
 
-**Returns:** `results[]` — one entry per key with same fields as `composite_risk`. Each entry carries `reliability_flags` only when the per-batch kwarg is true.
+**Returns:** `results[]` — one entry per key with same fields as `composite_risk`. Each entry carries `reliability_flags` only when the per-batch kwarg is true. One top-level `calibration` keyed by pattern covers every entry.
 
 ---
 
@@ -2414,7 +2445,7 @@ Multi-detector anomaly consensus. Calibrates each enabled detector to a per-enti
 
 Available detectors:
 
-- `delta_norm` — the pattern's own anomaly p-value (`conformal_p`; on a calibrated pattern, the p-value of its evidence score) (always available)
+- `pattern_score` — the pattern's own evidence as a p-value, whichever rule flags the pattern: the stored `conformal_p` on a calibrated pattern; on a pattern flagged by θ, which has no calibrated p-value, the in-sample tail rank of `delta_norm` (always available). Example: `detectors=["pattern_score", "neighbor_contamination"]`; the old name `delta_norm` raises an error naming `pattern_score`
 - `neighbor_contamination` — graph-neighbour anomaly density
 - `segment_shift` — categorical-segment anomaly rate (Fisher exact, back-projected per entity)
 - `trajectory_continuous` — DTW distance vs population-median trajectory. Opt-in: not in the default set; pass it in `detectors`. It reads the temporal history of the sampled entities.
@@ -2430,7 +2461,7 @@ Every entity is combined over the same family — the detectors that produced a 
 | `sample_size` | int | `10000` | Cap on geometry rows used per detector |
 | `top_n` | int | `50` | Maximum entries returned |
 
-**Returns:** `results[]`, ranked `{primary_key, hmp, p_per_detector, rank, reliability_flags}` ascending by `hmp`. `p_per_detector` only contains detectors that produced a valid p-value for the entity. `reliability_flags` is attached to the top-N post-truncation only — one extra `read_geometry` scoped to surviving keys, skipped silently on storage backends that don't carry a `delta` column.
+**Returns:** `results[]`, ranked `{primary_key, hmp, p_per_detector, rank, reliability_flags}` ascending by `hmp`. `p_per_detector` only contains detectors that produced a valid p-value for the entity. `reliability_flags` is attached to the top-N post-truncation only — one extra `read_geometry` scoped to surviving keys, skipped silently on storage backends that don't carry a `delta` column. Top level: `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -2444,10 +2475,10 @@ Categorical multi-detector consensus typology. Surfaces the pattern of agreement
 | `detectors` | list[string] | `null` | Subset of detector names to include. `null` enables the default set (every detector except the opt-in `trajectory_continuous`). |
 | `sample_size` | int | `10000` | Cap on geometry rows scored |
 | `top_n` | int | `50` | Maximum entries returned |
-| `anomaly_threshold` | float | `0.01` | p-value below which a detector flags "anomalous" for this entity |
+| `anomaly_threshold` | float | `0.01` | p-value below which a detector flags "anomalous" for this entity. The pattern's own detector (`pattern_score`) votes "anomalous" exactly when the entity is flagged (stored `is_anomaly`), never by this cut. `segment_shift` scores the entity's segment, not the entity: a p below this cut supports an anomaly, any other p abstains (listed in `borderline_detectors`), so an entity in an ordinary segment is not a `mixed_signal` |
 | `normal_threshold` | float | `0.5` | p-value above which a detector flags "normal". Must be > `anomaly_threshold`. |
 
-**Returns:** `results[]`, ranked `{primary_key, classification, anomalous_detectors, normal_detectors, n_detectors_fired, hmp, p_per_detector, rank}`. Classifications (sort priority): `mixed_signal` (≥1 detector flags anomaly AND ≥1 flags normal — most actionable, surfaces hidden-mule signature) > `anomalous_consensus` (≥2 agree on anomaly, none disagree) > `single_detector_signal` (exactly one detector fires) > `normal_consensus` (≥2 agree on normal) > `insufficient_data` (no detectors fired). Within each class, entries sorted by HMP ascending.
+**Returns:** `results[]`, ranked `{primary_key, classification, anomalous_detectors, normal_detectors, n_detectors_fired, hmp, p_per_detector, rank}`. Classifications (sort priority): `mixed_signal` (≥1 detector flags anomaly AND ≥1 flags normal — most actionable, surfaces hidden-mule signature; `segment_shift` never counts as the normal side, since an ordinary segment says nothing about the entity) > `anomalous_consensus` (≥2 agree on anomaly, none disagree) > `single_detector_signal` (exactly one detector fires) > `normal_consensus` (≥2 agree on normal) > `insufficient_data` (no detectors fired). Within each class, entries sorted by HMP ascending. Top level: `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 ---
 
@@ -2465,7 +2496,7 @@ Screens an entire entity population across all geometric patterns in one call. F
 | `borderline_rank_threshold` | int | `80` | Rank percentile threshold for borderline sources (used with `include_borderline`) |
 | `top_n` | int | `100` | Max results, sorted by score descending |
 
-**Returns:** `total_flagged` (every entity at or above the threshold, not only the `top_n` returned), `sources_summary{}`, `hits[]` — each hit: `{primary_key, score, weighted_score, sources{}, interpretation?}`. The `interpretation` field is emitted (scoring-mode-invariant) when the hit's flagged-source pattern is interpretable: `"anomalous in {source} only, normal in {others} — potential cross-pattern discrepancy"` when exactly one source flagged the entity and at least two sources participated, or `"anomalous across all {N} sources — coordinated multi-pattern anomaly"` when every participating source flagged the entity. Omitted for partial overlap in the middle (2 ≤ flagged < n_sources) or for single-source scans. A text shared by several hits is sent once: those hits carry `interpretation_ref` (e.g. `"t1"`) into the top-level `interpretations` map instead of the inline text.
+**Returns:** `total_flagged` (every entity at or above the threshold, not only the `top_n` returned), `sources_summary{}`, `calibration` (`{pattern_id: {status, guarantee, scope, n_ref, calibrated_at}}`, once per source pattern (see [Calibration contract](#hypertopos-mcp--tool-reference))), `hits[]` — each hit: `{primary_key, score, weighted_score, sources{}, interpretation?}`. The `interpretation` field is emitted (scoring-mode-invariant) when the hit's flagged-source pattern is interpretable: `"anomalous in {source} only, normal in {others} — potential cross-pattern discrepancy"` when exactly one source flagged the entity and at least two sources participated, or `"anomalous across all {N} sources — coordinated multi-pattern anomaly"` when every participating source flagged the entity. Omitted for partial overlap in the middle (2 ≤ flagged < n_sources) or for single-source scans. A text shared by several hits is sent once: those hits carry `interpretation_ref` (e.g. `"t1"`) into the top-level `interpretations` map instead of the inline text.
 
 **Source spec formats** (dispatched by `type` field — 4 source types):
 ```json
@@ -2485,7 +2516,7 @@ Screens an entire entity population across all geometric patterns in one call. F
 - `compound` — geometry ∩ points intersection
 - `graph` — graph contagion: flags entities whose anomalous counterparty ratio exceeds `contagion_threshold`. Requires event pattern with edge table. Auto-discovered by `auto_discover()`
 
-Each source hit carries `anomaly_intensity`, its contribution to `weighted_score`: `delta_norm / theta_norm` for geometry sources (`log(conformal_p) / log(alpha)` on a calibrated pattern, where `alpha = 1 − anomaly_percentile/100` is the alarm budget; either way 1 marks the anomaly boundary), `anomalous_count / related_count` for chain, composite and graph sources, `1.0` for points sources. For chain and composite sources, `related_count` in each hit reflects the entity-specific related count (not the total pattern population).
+A direct source on a calibrated pattern leads each hit with `conformal_p`, the stored p-value behind its verdict. Each source hit carries `anomaly_intensity`, its contribution to `weighted_score`: `delta_norm / theta_norm` for geometry sources (`log(conformal_p) / log(alpha)` on a calibrated pattern, where `alpha = 1 − anomaly_percentile/100` is the alarm budget; either way 1 marks the anomaly boundary), `anomalous_count / related_count` for chain, composite and graph sources, `1.0` for points sources. For chain and composite sources, `related_count` in each hit reflects the entity-specific related count (not the total pattern population). `max_delta_norm` appears only on sources that measure geometry (direct, chain, composite); graph and points sources omit it.
 
 ---
 
@@ -2509,7 +2540,7 @@ Full recalibration: reads all shape vectors, recomputes population statistics (m
 
 **Patterns with `gmm_n_components`** are refused with an error: their statistics are fitted per mixture component, which `recalibrate` does not refit. Rebuild the sphere to recalibrate them.
 
-**When to use:** When `sphere_overview` reports `calibration_stale: true` or `calibration_blocked: true`. Check `check_alerts` first for `calibration_drift` alert type. Use `branch=` to test a recalibration in isolation before applying it to main.
+**When to use:** When `sphere_overview` reports `calibration.status` `"drift"` or `"stale"` (on `"untested"`, wait for more rows before judging). Check `check_alerts` first for `calibration_drift` alert type. Use `branch=` to test a recalibration in isolation before applying it to main.
 
 ---
 
@@ -2532,8 +2563,8 @@ Anomaly membership uses the same rule as `anomaly_summary` and `find_anomalies`:
 |-------|-------------|
 | `n_from` | Entity count on the "from" side (main, or `other`) |
 | `n_to` | Entity count on the "to" side (`branch`) |
-| `anomalies_from` | Count of entities at or above the from-side threshold |
-| `anomalies_to` | Count of entities at or above the to-side threshold |
+| `anomalies_from` | Count of entities with the stored `is_anomaly` flag on the from side |
+| `anomalies_to` | Count of entities with the stored `is_anomaly` flag on the to side |
 | `flipped_in` | Among entities on both sides, those anomalous on the branch but not on the from side |
 | `flipped_out` | Among entities on both sides, those anomalous on the from side but not on the branch |
 | `theta_from` / `theta_to` | The two thresholds: `delta_norm` at the anomaly percentile on uncalibrated patterns; on a calibrated pattern the lowest flagged `anomaly_score` on that side (or just above the highest score when nothing is flagged); `null` on per-group calibrated patterns, where each group has its own threshold |
@@ -2545,6 +2576,7 @@ Anomaly membership uses the same rule as `anomaly_summary` and `find_anomalies`:
 | `only_in_to` | Keys present on the to side only |
 | `calibration_drift` | `CalibrationDriftReport` for the two fits; `null` when the schemas differ |
 | `recipe` | The branch's recipe log: every write made on it (recalibrations, incremental ingests, finalizations) with parameters and result fingerprints. In the compact format, list parameters longer than 10 items (such as `exclude_keys`) are cut to their first 10 |
+| `calibration` | `{status, guarantee, scope, n_ref, calibrated_at}` (see [Calibration contract](#hypertopos-mcp--tool-reference)) of the pattern in the session's open sphere (main, or the branch the session was opened on) — not necessarily either compared side |
 | `omitted` | Compact format only, when a recipe list was cut: `{"recipe": {"<seq>.<field>": full_length}, "full_response": …}` |
 
 ---
@@ -2657,7 +2689,7 @@ Detect population segments with disproportionate anomaly rates (segment shift).
 | `min_shift_ratio` | float | 2.0 | Min segment/population anomaly rate ratio |
 | `top_n` | integer | 20 | Max segments returned |
 
-**Returns:** `pattern_id`, `max_cardinality`, `min_shift_ratio`, `total_found`, `results[]` where each result has: `segment_property`, `segment_value`, `anomaly_rate`, `population_rate`, `shift_ratio`, `entity_count`, `anomalous_count`, `interpretation`.
+**Returns:** `pattern_id`, `max_cardinality`, `min_shift_ratio`, `total_found`, `results[]` where each result has: `segment_property`, `segment_value`, `anomaly_rate`, `population_rate`, `shift_ratio`, `entity_count`, `anomalous_count`, `interpretation`; `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference)).
 
 Returns `{"diagnostic": "..."}` (instead of silent empty) if no string columns exist in the pattern or no segments exceed the shift threshold.
 
@@ -2701,7 +2733,8 @@ See [mcp-spec.md](mcp-spec.md) for the full handler table. Categories:
 | Smart-mode exclusive | 6 | assess_false_positive, detect_event_rate_anomaly, detect_hub_anomaly_concentration, detect_composite_subgroup_inflation, detect_collective_drift, detect_temporal_burst |
 
 **Returns:** `query`, `capabilities`, `plan` (steps + rationale), `results` (per step,
-keyed by step name; steps sharing a name are keyed `name[pattern_id]`),
+keyed by step name; steps sharing a name are keyed `name[pattern_id]`; a `find_anomalies`
+step carries `calibration` (see [Calibration contract](#hypertopos-mcp--tool-reference))),
 `interpretation` (optional LLM summary), `elapsed_ms`.
 
 **Operation modes — Smart vs Manual:**
@@ -2731,7 +2764,7 @@ Continuous anchor patterns whose dimensions are point properties carry a second 
 
 - `anomaly_score` — the mean of the population ranks of the scoring axes: `mahal` (Ledoit–Wolf Mahalanobis distance on rank-Gaussian coordinates of `score_dims`), `current` (the entity's motion against the population's velocity field, from the event pattern with an edge table on its line — requested by default, fitted only when such an event line exists) and, when the pattern opts in, `knn` (distance to its nearest peers)
 - `conformal_p` — conformal p-value against the fitted population — the fraction of the calibration reference scoring at least as high as the entity
-- `is_anomaly = conformal_p ≤ 1 − anomaly_percentile/100` — the alarm budget: at the 95th percentile at most 5 % of the population is flagged; entities scored later keep that budget while the population does not move. θ is not the boundary on these patterns
+- `is_anomaly = conformal_p ≤ 1 − anomaly_percentile/100` — the alarm budget: at the 95th percentile at most 5 % of the fitted population is flagged; each entity scored later is flagged with probability at most 5 % while the population does not move (a marginal guarantee per row, not a cap on a batch; `check_alerts` tests the batch). θ is not the boundary on these patterns
 - `score_delta` — the rank-Gaussian coordinates the score is computed on (`{dim: z}` in `get_polygon`)
 
 `explain_anomaly` splits the evidence `−log2 conformal_p` into bits per axis and per dimension. New entities (incremental ingest, hypothetical-entity tools) are scored against the stored reference, keeping the alarm budget while the population does not move (on smaller calibrations via out-of-fold scores; on larger ones the difference is within noise); `check_alerts` raises `calibration_age` when the reference is older than 60 days, `alarm_rate_drift` (MEDIUM) when rows written since the calibration exceed that budget, and `population_drift` (MEDIUM) when those rows no longer follow the calibrated population.

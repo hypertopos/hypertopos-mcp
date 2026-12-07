@@ -7,59 +7,71 @@
     }
   },
   "bits": 4.9307,
+  "calibration": {
+    "guarantee": "marginal",
+    "n_ref": 121,
+    "scope": "global",
+    "status": "ok"
+  },
   "conformal_p": 0.03278688,
   "delta_norm": 34.3107,
   "pattern_id": "account_behavior_pattern",
   "primary_key": "85",
+  "reliability_flags": {
+    "dominant_dim": "n_distinct_banks",
+    "dominant_dim_share": 0.2532,
+    "flags": [],
+    "single_dim_driven": false
+  },
   "severity": "low",
   "temporal_slices": 25,
   "top_dimensions": [
     {
       "bits": 1.2484,
       "dim": "n_distinct_banks",
-      "pct_of_total": 0.2532,
+      "pct_of_total": 25.3,
       "z": -1.877
     },
     {
       "bits": 1.1626,
       "dim": "tx_count",
-      "pct_of_total": 0.2358,
+      "pct_of_total": 23.6,
       "z": -1.1305
     },
     {
       "bits": 1.0482,
       "dim": "burst_daily",
-      "pct_of_total": 0.2126,
+      "pct_of_total": 21.3,
       "z": 2.0016
     },
     {
       "bits": 0.5526,
       "dim": "burst_monthly",
-      "pct_of_total": 0.1121,
+      "pct_of_total": 11.2,
       "z": 1.6855
     },
     {
       "bits": 0.4982,
       "dim": "burst_weekly",
-      "pct_of_total": 0.101,
+      "pct_of_total": 10.1,
       "z": 1.8129
     },
     {
       "bits": 0.2176,
       "dim": "n_standing_orders_derived",
-      "pct_of_total": 0.0441,
+      "pct_of_total": 4.4,
       "z": -0.9215
     },
     {
       "bits": 0.1269,
       "dim": "n_categories",
-      "pct_of_total": 0.0257,
+      "pct_of_total": 2.6,
       "z": -0.6175
     },
     {
       "bits": 0.0762,
       "dim": "n_operations",
-      "pct_of_total": 0.0155,
+      "pct_of_total": 1.5,
       "z": -0.2886
     }
   ]

@@ -6,7 +6,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io)
-[![Version](https://img.shields.io/badge/version-0.13.1-%235500FF.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.14.0-%235500FF.svg)](pyproject.toml)
 
 Point the server at a sphere built with [hypertopos](https://github.com/hypertopos/hypertopos-py), connect an MCP client, and the agent navigates the data instead of querying it: rank what is out of place, explain one entity, jump along a relationship, test a what-if on a branch.
 
@@ -106,7 +106,7 @@ detect_pattern(query="accounts with anomalously high transaction counts")
       "top_entities": [{"key": "20", "delta_norm": 21.667}, {"key": "42", "delta_norm": 15.636},
                        {"key": "85", "delta_norm": 34.311}, …]},
     "find_regime_changes": {"total": 1, "results": [{"magnitude": 19.23633,
-      "top_changed_dimensions": [{"dimension": "_d_burst_daily", "diff": -14.19476}, …],
+      "top_changed_dimensions": [{"dimension": "burst_daily", "diff": -14.19476}, …],
       "description": "Population centroid shifted 19.236 (threshold 8.135)", "near_data_boundary": true}]},
     …
   },
@@ -119,7 +119,7 @@ detect_pattern(query="accounts with anomalously high transaction counts")
 }
 ```
 
-`find_anomalies` ranks entities by the pattern's calibrated score: `conformal_p` is the fraction of the calibration reference scoring at least as high, `is_anomaly` is the alarm budget (`conformal_p` at most 5 % at the 95th percentile), and each entity still says which dimensions carry it:
+`find_anomalies` ranks entities by the pattern's calibrated score: `conformal_p` is the fraction of the calibration reference scoring at least as high, `is_anomaly` is the alarm budget (`conformal_p` at most 5 % at the 95th percentile), and each entity names the dimensions that carry its evidence as `{dim, z, pct_of_total}`, the share in percent:
 
 ```text
 find_anomalies(pattern_id="account_behavior_pattern", top_n=3)
@@ -129,14 +129,14 @@ find_anomalies(pattern_id="account_behavior_pattern", top_n=3)
     {"primary_key": "20", "delta_norm": 21.6675, "score_rank_pct": 99.17, "is_anomaly": true,
      "anomaly_score": 0.9958678, "conformal_p": 0.01639344,
      "reliability_flags": {"single_dim_driven": false, "dominant_dim": "n_distinct_banks", "dominant_dim_share": 0.5311, "flags": []},
-     "anomaly_dimensions": [{"dim": "n_distinct_banks", "z": -3.5857, "mahal_share": 0.5310657},
-                            {"dim": "tx_count", "z": -3.6683, "mahal_share": 0.2030314}, …]},
+     "anomaly_dimensions": [{"dim": "n_distinct_banks", "z": -3.5857, "pct_of_total": 53.1},
+                            {"dim": "tx_count", "z": -3.6683, "pct_of_total": 20.3}, …]},
     {"primary_key": "42", "anomaly_score": 0.9876033, "conformal_p": 0.02459016, …},
     {"primary_key": "85", "anomaly_score": 0.9793388, "conformal_p": 0.03278688, …}
   ],
   "properties": {"columns": ["primary_key", "account_id", "frequency", "district_id", "region", …], "rows": [["20", …], ["42", …], ["85", …]]},
-  "clusters": [{"label": "missing: _d_n_distinct_banks, _d_burst_daily, _d_burst_monthly; elevated: _d_n_operations", "count": 1, "examples": ["20"]}, …],
-  "omitted": {"delta": "polygons and clusters (anomaly_dimensions / labels kept)",
+  "clusters": [{"label": "missing: tx_count", "count": 1, "driver_mean": -3.67, "examples": ["20"]}, …],
+  "omitted": {"delta": "polygons (anomaly_dimensions kept)",
               "properties": ["owner_birth_year", "n_clients", …],
               "full_response": "repeat with summary=false, or get_polygon('account_behavior_pattern') after goto(<key>)"}
 }
@@ -150,9 +150,9 @@ explain_anomaly(primary_key="85", pattern_id="account_behavior_pattern")
   "severity": "low", "conformal_p": 0.032787, "anomaly_score": 0.979339, "bits": 4.9307,
   "axes": {"mahal": {"rank": 0.9793, "bits": 4.9307}},
   "top_dimensions": [
-    {"dim": "n_distinct_banks", "z": -1.877, "bits": 1.2484, "pct_of_total": 0.2532},
-    {"dim": "tx_count", "z": -1.1305, "bits": 1.1626, "pct_of_total": 0.2358},
-    {"dim": "burst_daily", "z": 2.0016, "bits": 1.0482, "pct_of_total": 0.2126},
+    {"dim": "n_distinct_banks", "z": -1.877, "bits": 1.2484, "pct_of_total": 25.3},
+    {"dim": "tx_count", "z": -1.1305, "bits": 1.1626, "pct_of_total": 23.6},
+    {"dim": "burst_daily", "z": 2.0016, "bits": 1.0482, "pct_of_total": 21.3},
     …
   ],
   "delta_norm": 34.3107, "temporal_slices": 25
@@ -175,9 +175,9 @@ get_polygon(pattern_id="tx_pattern")
 {"primary_key": "TX-0027039", "delta_norm": 47.5265, "score_rank_pct": 100.0, "is_anomaly": true, "theta_norm": 11.8281,
  "total_edges": 4, "alive_edges": 3,
  "edges": [{"line_id": "accounts", "point_key": "114", "status": "alive", "direction": "in", "is_jumpable": true}, …],
- "anomaly_dimensions": [{"label": "amount", "delta": 41.4031, "contribution_pct": 75.9},
-                        {"label": "balance", "delta": 23.2983, "contribution_pct": 24.0}],
- "witness": {"witness_size": 1, "witness_dims": [{"label": "amount", "delta_value": 41.4031}]}, …}
+ "anomaly_dimensions": [{"dim": "amount", "delta": 41.4031, "pct_of_total": 75.9},
+                        {"dim": "balance", "delta": 23.2983, "pct_of_total": 24.0}],
+ "witness": {"witness_size": 1, "witness_dims": [{"dim": "amount", "delta": 41.4031}]}, …}
 
 jump_polygon(target_line_id="accounts")
 {"type": "Point", "primary_key": "114", "line_id": "accounts", "status": "active",
@@ -214,6 +214,8 @@ get_session_stats()
 
 > [!IMPORTANT]
 > A session does not see new data until it reopens. When `snapshot.stale` is `true`, call `open_sphere(path=…)` again — it pins the session to the latest state. Nothing refreshes on its own.
+
+**Every verdict names its rule.** A pattern flags an entity by one of two rules: a calibrated pattern when its p-value is inside the alarm budget (`conformal_p ≤ 1 − anomaly_percentile/100`), a pattern flagged by θ when its `delta_norm` reaches θ. A θ pattern has no p-value, so its results carry no `conformal_p`. Every response with a verdict carries a `calibration` object, `{status, guarantee, scope, n_ref, calibrated_at}`: `guarantee` is `marginal` under the p-value rule and `none` under θ or drift, and `status` says whether the population still matches the calibration (`ok`, `drift`, `stale`, or `untested` with a `reason`). Per-dimension evidence always reads `{dim, z | delta, pct_of_total}`, and severities use one scale, `normal < low < medium < high < extreme`. The words are the same in the Python API and in Spark.
 
 **Responses are compact.** The default format returns labelled `{dim: value}` maps instead of positional vectors, one `properties` table per entity list instead of a dict on every item, and shared explanatory text once instead of per result. Anything left out is named in an `omitted` map together with how to get it; a part that failed to load is listed in `failed_parts`. `open_sphere(response_format="full")` (or `HYPERTOPOS_MCP_FORMAT=full`) returns everything. Every response is strict JSON — non-finite numbers come back as `null`.
 

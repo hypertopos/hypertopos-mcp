@@ -57,12 +57,20 @@ def _make_polygon(primary_key: str):
     return SimpleNamespace(primary_key=primary_key)
 
 
-def _stub_sphere_with_theta(theta_norm: float):
-    """Stub ``_state["sphere"]._sphere.patterns[pattern_id].theta`` so the
-    tool's near_data_boundary derivation can read ``np.linalg.norm(theta)``."""
+def _stub_sphere_with_theta(theta_norm: float, *, calibrated: bool = True):
+    """Stub ``_state["sphere"]._sphere.patterns[pattern_id]``.
+
+    Calibrated by default (score_dims set, alarm budget 0.05): the verdict is
+    conformal_p against the budget. ``calibrated=False`` gives a theta pattern
+    whose boundary band reads the row's θ (here the pattern θ).
+    """
     # Build a theta vector whose L2 norm is exactly theta_norm.
     theta = np.array([theta_norm, 0.0], dtype=np.float64)
-    pattern = SimpleNamespace(theta=theta)
+    pattern = SimpleNamespace(
+        theta=theta,
+        score_dims=("a", "b") if calibrated else (),
+        anomaly_percentile=95.0,
+    )
     sphere = SimpleNamespace(patterns={"account_pattern": pattern})
     state_sphere = MagicMock()
     state_sphere._sphere = sphere
@@ -73,6 +81,8 @@ def _stub_sphere_with_theta(theta_norm: float):
 def fake_state():
     """Install a navigator + sphere stub into _state; restore on teardown."""
     nav = MagicMock()
+    # No groups in the stub: the row's θ is the pattern θ.
+    nav._row_theta_norm.side_effect = lambda pattern, _key: float(np.linalg.norm(pattern.theta))
     saved_nav = _state.get("navigator")
     saved_sphere = _state.get("sphere")
     _state["navigator"] = nav
@@ -98,7 +108,7 @@ def _stub_default_navigator(
     signed_confidence: float | None = 0.85,
     single_dim_driven: bool = False,
     stability_per_alpha: tuple[bool, bool, bool] = (True, True, True),
-    calibration_health: str = "good",
+    calibration_status: str = "ok",
     cross_pattern_signals: dict | None = None,
 ) -> None:
     # Stability at each alpha is now ``conformal_p <= alpha`` — a direct,
@@ -130,13 +140,12 @@ def _stub_default_navigator(
         },
     }
 
-    nav.sphere_overview.return_value = [
-        {
-            "pattern_id": "account_pattern",
-            "calibration_health": calibration_health,
-            "total_entities": 1000,
-        }
-    ]
+    nav.calibration_state.return_value = {
+        "status": calibration_status,
+        "guarantee": "marginal",
+        "scope": "global",
+        "n_ref": 1000,
+    }
 
     nav.cross_pattern_profile.return_value = {
         "primary_key": "E1",
@@ -166,7 +175,6 @@ def test_high_certainty_anomalous_full_agreement(fake_state):
         delta_norm=10.0,  # far above 1.2 * 2.5 = 3.0 → not boundary
         single_dim_driven=False,
         stability_per_alpha=(True, True, True),
-        calibration_health="good",
     )
     body = assess_anomaly_certainty("E1", "account_pattern")
     parsed = json.loads(body)
@@ -191,7 +199,6 @@ def test_high_certainty_confident_normal(fake_state):
         is_anomaly=False,
         delta_norm=0.5,  # well below 0.8 * 2.5 = 2.0 → not boundary
         stability_per_alpha=(False, False, False),
-        calibration_health="good",
         cross_pattern_signals={"chain_pattern": {"is_anomaly": False}},
     )
     body = assess_anomaly_certainty("E1", "account_pattern")
@@ -202,7 +209,11 @@ def test_high_certainty_confident_normal(fake_state):
 
 
 def test_contested_single_dim_on_boundary(fake_state):
-    """Anomalous, single-dim-driven, sitting on the boundary → "contested"."""
+    """Theta pattern: anomalous, single-dim-driven, inside the theta band → "contested".
+
+    A theta pattern has no conformal decision, so there is no sweep (null).
+    """
+    _state["sphere"] = _stub_sphere_with_theta(2.5, calibrated=False)
     _stub_default_navigator(
         fake_state,
         is_anomaly=True,
@@ -215,6 +226,8 @@ def test_contested_single_dim_on_boundary(fake_state):
     assert parsed["certainty_verdict"] == "contested"
     assert parsed["reliability_flags"]["single_dim_driven"] is True
     assert parsed["reliability_flags"]["near_data_boundary"] is True
+    assert parsed["stability_across_alphas"] is None
+    assert "stability_sweep" not in parsed["steps_status"]
 
 
 def test_low_certainty_unstable_anomaly(fake_state):
@@ -247,17 +260,16 @@ def test_discriminator_four_distinct_verdicts(fake_state):
         delta_norm=10.0,
         single_dim_driven=False,
         stability_per_alpha=(True, True, True),
-        calibration_health="good",
     )
     verdicts.add(json.loads(assess_anomaly_certainty("E1", "account_pattern"))["certainty_verdict"])
 
-    # Case 2 — single-dim on boundary → contested
+    # Case 2 — single-dim, conformal_p near the budget → contested
     _stub_default_navigator(
         fake_state,
         is_anomaly=True,
-        delta_norm=2.6,
+        delta_norm=10.0,
         single_dim_driven=True,
-        stability_per_alpha=(True, True, True),
+        conformal_p=0.04,
     )
     verdicts.add(json.loads(assess_anomaly_certainty("E1", "account_pattern"))["certainty_verdict"])
 
@@ -271,7 +283,7 @@ def test_discriminator_four_distinct_verdicts(fake_state):
     )
     verdicts.add(json.loads(assess_anomaly_certainty("E1", "account_pattern"))["certainty_verdict"])
 
-    # Case 4 — 2/3 stability, healthy → moderate
+    # Case 4 — 2/3 stability, healthy → medium
     _stub_default_navigator(
         fake_state,
         is_anomaly=True,
@@ -281,7 +293,7 @@ def test_discriminator_four_distinct_verdicts(fake_state):
     )
     verdicts.add(json.loads(assess_anomaly_certainty("E1", "account_pattern"))["certainty_verdict"])
 
-    assert verdicts == {"high", "contested", "low", "moderate"}, (
+    assert verdicts == {"high", "contested", "low", "medium"}, (
         f"Discriminator collapsed — got {sorted(verdicts)}; "
         "verdict rule does not discriminate four engineered scenarios."
     )
@@ -322,7 +334,6 @@ def test_genuinely_anomalous_entity_not_contested_without_sampling(fake_state):
         delta_norm=12.0,  # far above 1.2 * 2.5 = 3.0 → not boundary
         conformal_p=0.0005,  # in the extreme tail → stable at every alpha
         single_dim_driven=False,
-        calibration_health="good",
     )
 
     body = assess_anomaly_certainty("E1", "account_pattern")
@@ -346,8 +357,8 @@ def test_genuinely_anomalous_entity_not_contested_without_sampling(fake_state):
 # ---------------------------------------------------------------------------
 def test_sanitises_non_finite_conformal_p_and_signed_confidence(fake_state):
     """An NaN conformal_p or +inf signed_confidence emitted by explain_anomaly
-    must serialise as JSON null, never as Infinity/NaN literals (RFC 8259
-    strict parsers reject Infinity / NaN)."""
+    never serialise as Infinity/NaN literals (RFC 8259 strict parsers reject
+    Infinity / NaN): an unusable conformal_p is left out, signed_confidence is null."""
     _stub_default_navigator(
         fake_state,
         is_anomaly=True,
@@ -359,7 +370,7 @@ def test_sanitises_non_finite_conformal_p_and_signed_confidence(fake_state):
     body = assess_anomaly_certainty("E1", "account_pattern")
     # Strict-JSON parse must succeed.
     parsed = json.loads(body)
-    assert parsed["conformal_p"] is None
+    assert "conformal_p" not in parsed
     assert parsed["signed_confidence"] is None
     # Defence in depth — raw body has no Infinity/NaN literal tokens.
     assert "NaN" not in body
@@ -436,7 +447,6 @@ def test_high_certainty_counts_the_alphas_it_was_given(fake_state):
         delta_norm=10.0,
         single_dim_driven=False,
         conformal_p=0.001,
-        calibration_health="good",
     )
     parsed = json.loads(
         assess_anomaly_certainty("E1", "account_pattern", perturbation_alphas=[0.01, 0.05])
@@ -452,7 +462,7 @@ def test_empty_perturbation_alphas_is_refused(fake_state):
         assess_anomaly_certainty("E1", "account_pattern", perturbation_alphas=[])
 
 
-def test_stable_at_its_only_alpha_but_single_dim_is_moderate(fake_state):
+def test_stable_at_its_only_alpha_but_single_dim_is_medium(fake_state):
     # Stable at every alpha given, held back from "high" only by a flag: the
     # same verdict whether the caller passed one alpha or the default three.
     _stub_default_navigator(
@@ -461,8 +471,57 @@ def test_stable_at_its_only_alpha_but_single_dim_is_moderate(fake_state):
         delta_norm=10.0,
         single_dim_driven=True,
         conformal_p=0.001,
-        calibration_health="good",
     )
     one = json.loads(assess_anomaly_certainty("E1", "account_pattern", perturbation_alphas=[0.01]))
     three = json.loads(assess_anomaly_certainty("E1", "account_pattern"))
-    assert one["certainty_verdict"] == three["certainty_verdict"] == "moderate"
+    assert one["certainty_verdict"] == three["certainty_verdict"] == "medium"
+
+
+def test_budget_alpha_is_the_stored_flag_at_the_float32_boundary(fake_state):
+    # Stored conformal_p is float32: float32(0.05) > 0.05, yet the row is flagged.
+    # At the budget the sweep reports the stored flag, not a re-threshold.
+    p32 = float(np.float32(0.05))
+    assert p32 > 0.05
+    _stub_default_navigator(fake_state, is_anomaly=True, conformal_p=p32)
+    parsed = json.loads(assess_anomaly_certainty("E1", "account_pattern"))
+    assert parsed["stability_across_alphas"] == {"0.005": False, "0.01": False, "0.05": True}
+
+
+def test_theta_pattern_anomaly_without_flags_is_high(fake_state):
+    # No sweep on a theta pattern: an anomaly off the theta band, multi-dim, on a
+    # healthy calibration is "high", not "contested" for a missing sweep.
+    _state["sphere"] = _stub_sphere_with_theta(2.5, calibrated=False)
+    _stub_default_navigator(fake_state, is_anomaly=True, delta_norm=10.0, conformal_p=0.3)
+    parsed = json.loads(assess_anomaly_certainty("E1", "account_pattern"))
+    assert parsed["stability_across_alphas"] is None
+    assert parsed["certainty_verdict"] == "high"
+    # theta, not a p-value, decides the verdict: no conformal_p is reported
+    assert "conformal_p" not in parsed
+
+
+@pytest.mark.parametrize("status", ["drift", "stale"])
+def test_calibration_status_other_than_ok_is_stale(fake_state, status):
+    _stub_default_navigator(
+        fake_state, is_anomaly=True, conformal_p=0.001, calibration_status=status
+    )
+    parsed = json.loads(assess_anomaly_certainty("E1", "account_pattern"))
+    assert parsed["reliability_flags"]["calibration_stale"] is True
+    assert parsed["certainty_verdict"] == "medium"
+    assert parsed["calibration"]["status"] == status
+    fake_state.calibration_state.assert_called_with("account_pattern")
+
+
+def test_rationale_does_not_credit_the_verdict_to_a_signal_that_does_not_move_it(fake_state):
+    """Cross-pattern disagreement only withholds a bonus: a 'high' verdict is
+    not 'driven by' it; the rationale names it as a note."""
+    _stub_default_navigator(
+        fake_state,
+        is_anomaly=True,
+        delta_norm=10.0,
+        stability_per_alpha=(True, True, True),
+        cross_pattern_signals={"chain_pattern": {"is_anomaly": False}},
+    )
+    parsed = json.loads(assess_anomaly_certainty("E1", "account_pattern"))
+    assert parsed["certainty_verdict"] == "high"
+    assert "driven by" not in parsed["rationale"], parsed["rationale"]
+    assert "cross-pattern signals disagree" in parsed["rationale"], parsed["rationale"]

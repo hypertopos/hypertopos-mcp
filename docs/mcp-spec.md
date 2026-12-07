@@ -249,7 +249,8 @@ Negative caching: if `anthropic` package is not installed, the import failure is
 
 ### Internal modules
 
-- **`enrichment.py`** — shared response enrichment helper. Adds `temporal_hint`, `calibration_stale`, `continuous_mode_note`, `degenerate_warning` to tool responses. Used by navigation and geometry tools.
+- **`enrichment.py`** — shared response enrichment helper: batch entity-property lookups that attach `properties` to polygons. Used by navigation and geometry tools.
+- **`_format.py`** — lossless response restructuring (properties tables, hoisted text, compact polygons), `failed_parts` collection, and `attach_calibration`, which adds the pattern's calibration contract (`calibration`) once per verdict-bearing response.
 
 ## MCP Resources
 
@@ -308,10 +309,7 @@ When adding a new MCP tool:
 All tools that count anomalies (`sphere_overview`, `anomaly_summary`, `find_anomalies`,
 `aggregate_anomalies`, `detect_data_quality_issues`, `compare_branches`) use the same rule:
 
-- **Calibrated patterns** (non-empty `score_dims`): count entities with `is_anomaly = true` — the stored alarm-budget flag set by the conformal score at build / recalibration time. `sphere_overview` reports `anomaly_rate_source = "is_anomaly"` for these patterns.
-- **Other patterns**: live filter `delta_norm >= theta_norm` on geometry. `sphere_overview` reports `anomaly_rate_source = "delta_norm_scan"`. Patterns with `group_by_property` use the global theta here, consistent with `anomaly_summary` and `find_anomalies`.
-
-The two rules share a single implementation path that all of the tools above delegate to. Mixing them (e.g. reading `is_anomaly` on an uncalibrated pattern that uses per-group thresholds) would give inconsistent counts — the split is intentional.
+count entities with the stored `is_anomaly = true` flag, on every pattern. The flag is decided once, at build / recalibration time: `conformal_p ≤ 1 − anomaly_percentile/100` on calibrated patterns (non-empty `score_dims`), `delta_norm ≥ θ` on other patterns — the row's group θ on a pattern with `group_by_property`. Per-entity tools (`get_polygon`, `check_anomaly_batch`, `explain_anomaly` severity) read the same flag, so a count and the rows behind it always agree. No tool re-thresholds the stored `conformal_p` (it is stored as float32; a p-value exactly at the budget is flagged though `float32(p)` lies just above it).
 
 ### passive_scan source types
 

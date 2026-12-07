@@ -15,10 +15,10 @@ def test_top_dimensions_sorted_by_contribution() -> None:
     labels = ["customers", "products", "regions", "channels"]
     result = anomaly_dimensions(delta, labels, top_n=3)
     assert len(result) >= 1
-    assert result[0]["label"] == "customers"
-    assert result[0]["contribution_pct"] > 50.0
+    assert result[0]["dim"] == "customers"
+    assert result[0]["pct_of_total"] > 50.0
     # Sorted descending
-    pcts = [r["contribution_pct"] for r in result]
+    pcts = [r["pct_of_total"] for r in result]
     assert pcts == sorted(pcts, reverse=True)
 
 
@@ -32,8 +32,8 @@ def test_single_dimension() -> None:
     """Single-dim delta returns one entry at 100%."""
     result = anomaly_dimensions([5.0], ["only_dim"])
     assert len(result) == 1
-    assert result[0]["label"] == "only_dim"
-    assert result[0]["contribution_pct"] == 100.0
+    assert result[0]["dim"] == "only_dim"
+    assert result[0]["pct_of_total"] == 100.0
 
 
 def test_equal_contributions() -> None:
@@ -41,7 +41,7 @@ def test_equal_contributions() -> None:
     result = anomaly_dimensions([1.0, 1.0, 1.0], ["a", "b", "c"], top_n=3)
     assert len(result) == 3
     for r in result:
-        assert abs(r["contribution_pct"] - 33.3) < 1.0
+        assert abs(r["pct_of_total"] - 33.3) < 1.0
 
 
 def test_negligible_dims_excluded() -> None:
@@ -51,15 +51,13 @@ def test_negligible_dims_excluded() -> None:
     labels = ["big", "tiny"]
     result = anomaly_dimensions(delta, labels, top_n=2)
     assert len(result) == 1
-    assert result[0]["label"] == "big"
+    assert result[0]["dim"] == "big"
 
 
 def test_dim_labels_shorter_than_delta() -> None:
-    """When dim_labels is shorter than delta, fallback label is used."""
+    """When dim_labels is shorter than delta, a dim_<i> name is used."""
     delta = [1.0, 2.0, 3.0]
     labels = ["a"]  # only 1 label for 3 dims
     result = anomaly_dimensions(delta, labels, top_n=3)
-    # dim 2 (index 2) should have fallback label
-    dim2 = next((r for r in result if r["dim"] == 2), None)
-    assert dim2 is not None
-    assert dim2["label"] == "dim_2"
+    # dim 2 (index 2) has no label: it is named dim_2
+    assert result[0]["dim"] == "dim_2"

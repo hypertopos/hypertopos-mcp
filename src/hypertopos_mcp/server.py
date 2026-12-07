@@ -560,8 +560,23 @@ def _reset_call_stats() -> None:
     _call_stats["session_start"] = time.perf_counter()
 
 
+def _reimport_library() -> None:
+    """Import every loaded hypertopos.* module afresh.
+
+    The modules are dropped from sys.modules and imported again, so each one binds
+    the new objects of the modules it imports. Reloading them in place cannot
+    guarantee that: a module reloaded before one it imports from keeps the old
+    class (a session would build the old navigator).
+    """
+    names = [n for n in sys.modules if n == "hypertopos" or n.startswith("hypertopos.")]
+    for name in names:
+        del sys.modules[name]
+    for name in names:
+        importlib.import_module(name)
+
+
 def _reload_hypertopos_modules() -> None:
-    """Reload hypertopos.* then hypertopos_mcp.* tool modules (leaves first, root last).
+    """Import hypertopos.* afresh, then reload the hypertopos_mcp.* modules in place.
 
     server.py is intentionally excluded — it holds global _state and _state references
     imported by tool modules would break if server.py were reloaded.
@@ -572,23 +587,16 @@ def _reload_hypertopos_modules() -> None:
     """
     global HyperSphere
 
-    def _is_reloadable(n: str) -> bool:
-        return (
-            n == "hypertopos"
-            or n.startswith("hypertopos.")
-            or (n.startswith("hypertopos_mcp.") and n != "hypertopos_mcp.server")
-        )
-
-    # hypertopos.* first (library), then hypertopos_mcp.* (MCP layer). Package
-    # roots go last within their layer: a root re-imports names from its
-    # submodules, so those must already be reloaded.
+    _reimport_library()
+    # Package root last: it re-imports names from its submodules.
     to_reload = sorted(
-        [n for n in sys.modules if _is_reloadable(n)],
-        key=lambda n: (
-            0 if (n == "hypertopos" or n.startswith("hypertopos.")) else 1,
-            n in ("hypertopos", "hypertopos_mcp"),
-            n.count("."),
-        ),
+        [
+            n
+            for n in sys.modules
+            if n.startswith("hypertopos_mcp.") and n != "hypertopos_mcp.server"
+        ],
+        key=lambda n: n.count("."),
+        reverse=True,
     )
     for mod_name in to_reload:
         importlib.reload(sys.modules[mod_name])

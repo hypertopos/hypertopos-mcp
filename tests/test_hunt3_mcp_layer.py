@@ -58,7 +58,7 @@ def _run_plan(plan: dict) -> dict:
 
 def test_same_name_steps_keep_every_result(mock_smart_state: MagicMock) -> None:
     def per_pattern(pattern_id: str, **_: object) -> tuple:
-        poly = SimpleNamespace(primary_key=f"{pattern_id}-1", delta_norm=1.0)
+        poly = SimpleNamespace(primary_key=f"{pattern_id}-1", delta_norm=1.0, conformal_p=None)
         return [poly], {"pat_a": 1, "pat_b": 2, "pat_c": 3}[pattern_id], None, None
 
     mock_smart_state.π5_attract_anomaly.side_effect = per_pattern
@@ -392,3 +392,27 @@ def test_motif_tools_bipartite_sink_default_is_two() -> None:
     for tool in (analysis.score_motif, analysis.find_high_potential_motifs):
         fn = getattr(tool, "__wrapped__", tool)
         assert inspect.signature(fn).parameters["min_m"].default == 2, tool
+
+
+def test_fallback_low_word_on_another_phrase_keeps_descending(open_berka_sphere: str) -> None:
+    # "low" qualifies the balance, not the penalty count the plan ranks by.
+    from hypertopos_mcp.tools.smart import _available_steps, _fallback_plan
+
+    sphere = _state["sphere"]._sphere
+    patterns_info = {
+        pid: {
+            "type": p.pattern_type,
+            "entity_line": sphere.entity_line(pid),
+            "dimensions": [r.line_id.replace("_d_", "").replace("_", " ") for r in p.relations],
+            "dimension_ids": [r.line_id for r in p.relations],
+        }
+        for pid, p in sphere.patterns.items()
+    }
+    for query in (
+        "stressed accounts with many penalty interest charges and low balance",
+        "accounts with penalty interest stress, minimum balance",
+    ):
+        plan = _fallback_plan(query, _available_steps(), patterns_info)
+        ranked = [s for s in plan["steps"] if "rank_by_property" in s["params"]]
+        assert ranked, query
+        assert all(s["params"].get("rank_order", "desc") == "desc" for s in ranked), query
